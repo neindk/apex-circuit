@@ -314,8 +314,7 @@ fn make_music_loop() -> Vec<f32> {
     }
 
     // Chord pads, bass and arpeggio.
-    for bar_pair in 0..4usize {
-        let (chord, bass_root) = chords[bar_pair];
+    for (bar_pair, &(chord, bass_root)) in chords.iter().enumerate() {
         let start_beat = (bar_pair * 8) as f32;
         let chord_dur = 8.0 * beat;
 
@@ -341,8 +340,8 @@ fn make_music_loop() -> Vec<f32> {
         // Bass: eighth-note pulse with an octave pop.
         let pattern = [0.0f32, 0.0, 12.0, 0.0, 0.0, 0.0, 12.0, 0.0];
         for bar in 0..2usize {
-            for step in 0..8usize {
-                let note = bass_root + pattern[step];
+            for (step, &offset) in pattern.iter().enumerate() {
+                let note = bass_root + offset;
                 let f = midi(note);
                 let dur = beat * 0.5;
                 let n = (dur * MUSIC_RATE as f32) as usize;
@@ -543,32 +542,33 @@ pub fn update_audio(
     let mut engine_speed = 0.62f32;
     let mut engine_volume = 0.0f32;
 
-    if *state.get() == GameState::Racing && !muted.0 {
-        if let Some(car) = cars.iter().find(|c| c.is_player) {
-            let speed_ratio = (car.speed.max(0.0) / 66.0).clamp(0.0, 1.35);
-            match race.phase {
-                RacePhase::Countdown => {
-                    let rev = if keys.pressed(KeyCode::KeyW) || keys.pressed(KeyCode::ArrowUp) {
-                        0.9 + 0.4 * ((race.countdown * 5.0).sin().abs())
-                    } else {
-                        0.0
-                    };
-                    engine_speed = 0.62 + rev;
-                    engine_volume = 0.09 + rev * 0.04;
+    if *state.get() == GameState::Racing
+        && !muted.0
+        && let Some(car) = cars.iter().find(|c| c.is_player)
+    {
+        let speed_ratio = (car.speed.max(0.0) / 66.0).clamp(0.0, 1.35);
+        match race.phase {
+            RacePhase::Countdown => {
+                let rev = if keys.pressed(KeyCode::KeyW) || keys.pressed(KeyCode::ArrowUp) {
+                    0.9 + 0.4 * ((race.countdown * 5.0).sin().abs())
+                } else {
+                    0.0
+                };
+                engine_speed = 0.62 + rev;
+                engine_volume = 0.09 + rev * 0.04;
+            }
+            RacePhase::Racing => {
+                if !paused.0 {
+                    engine_speed =
+                        0.62 + speed_ratio * 1.55 + if car.boosting { 0.22 } else { 0.0 };
+                    engine_volume = 0.055
+                        + speed_ratio.min(1.0) * 0.15
+                        + if car.boosting { 0.055 } else { 0.0 };
                 }
-                RacePhase::Racing => {
-                    if !paused.0 {
-                        engine_speed =
-                            0.62 + speed_ratio * 1.55 + if car.boosting { 0.22 } else { 0.0 };
-                        engine_volume = 0.055
-                            + speed_ratio.min(1.0) * 0.15
-                            + if car.boosting { 0.055 } else { 0.0 };
-                    }
-                }
-                RacePhase::Finished => {
-                    engine_speed = 0.62;
-                    engine_volume = 0.06;
-                }
+            }
+            RacePhase::Finished => {
+                engine_speed = 0.62;
+                engine_volume = 0.06;
             }
         }
     }

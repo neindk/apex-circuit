@@ -113,6 +113,8 @@ Because all geometry, audio and fonts are generated or embedded, you can copy ju
 
 A pre-built macOS (Apple Silicon) archive is included at `dist/apex-circuit-macos-arm64.zip` from the development machine.
 
+GitHub Actions (`.github/workflows/build.yml`) runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` on every push and pull request, packages the macOS and Windows release archives as downloadable artifacts, and attaches both zips to a GitHub Release when a tag is pushed (for example `git tag v0.1.0 && git push origin v0.1.0`).
+
 ---
 
 ## How to play well

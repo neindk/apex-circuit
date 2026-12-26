@@ -125,14 +125,13 @@ mod debug_tools {
         if std::env::var("APEX_AUTOPILOT").is_ok() {
             app.world_mut().resource_mut::<car::Autopilot>().0 = true;
         }
-        if let Ok(speed) = std::env::var("APEX_SPEED") {
-            if let Ok(speed) = speed.parse::<f32>() {
-                if speed > 0.0 {
-                    app.add_systems(Startup, move |mut time: ResMut<Time<Virtual>>| {
-                        time.set_relative_speed(speed);
-                    });
-                }
-            }
+        if let Ok(speed) = std::env::var("APEX_SPEED")
+            && let Ok(speed) = speed.parse::<f32>()
+            && speed > 0.0
+        {
+            app.add_systems(Startup, move |mut time: ResMut<Time<Virtual>>| {
+                time.set_relative_speed(speed);
+            });
         }
 
         let shot_race_time = std::env::var("APEX_SHOT_RACE_TIME")
@@ -198,7 +197,7 @@ mod debug_tools {
     }
 
     fn debug_log_race(state: Res<DebugState>, race: Res<RaceState>, cars: Query<&car::Car>) {
-        if state.frame % 90 != 0 {
+        if !state.frame.is_multiple_of(90) {
             return;
         }
         let mut cars: Vec<&car::Car> = cars.iter().collect();
@@ -245,15 +244,16 @@ mod debug_tools {
 
         let mut take_shot = false;
         if !state.shot_done {
-            if let Some(shot_frame) = state.shot_frame {
-                if state.frame >= shot_frame {
-                    take_shot = true;
-                }
+            if let Some(shot_frame) = state.shot_frame
+                && state.frame >= shot_frame
+            {
+                take_shot = true;
             }
-            if let Some(t) = state.shot_race_time {
-                if race.phase == race::RacePhase::Racing && race.race_time >= t {
-                    take_shot = true;
-                }
+            if let Some(t) = state.shot_race_time
+                && race.phase == race::RacePhase::Racing
+                && race.race_time >= t
+            {
+                take_shot = true;
             }
             if state.shot_on_finish && race.phase == race::RacePhase::Finished {
                 take_shot = true;
@@ -281,10 +281,10 @@ mod debug_tools {
                 state.shot_frame_taken.map(|f| f + 20)
             }
         });
-        if let Some(quit_at) = quit_at {
-            if state.frame >= quit_at {
-                exit.write(AppExit::Success);
-            }
+        if let Some(quit_at) = quit_at
+            && state.frame >= quit_at
+        {
+            exit.write(AppExit::Success);
         }
     }
 }

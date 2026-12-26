@@ -272,7 +272,6 @@ fn setup_sky_and_light(
             maximum_distance: 175.0,
             first_cascade_far_bound: 26.0,
             overlap_proportion: 0.15,
-            ..default()
         }
         .build(),
     ));
