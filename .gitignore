@@ -1,0 +1,6 @@
+/target
+.DS_Store
+*.log
+# Unpacked release folders (the packaged zip is tracked instead)
+/dist/apex-circuit-macos-*/
+/dist/apex-circuit-windows-*/
