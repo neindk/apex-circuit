@@ -6,12 +6,13 @@ use bevy::text::FontSize;
 use bevy::ui::{ColorStop, LinearGradient, Pressed};
 use bevy::ui_widgets::{Activate, ActivateOnPress, Button};
 
-use crate::car::Car;
+use crate::car::{Car, NITRO_CRITICAL_LEVEL, NITRO_MIN_ACTIVATION};
 use crate::race::{
     GameState, Paused, RacePhase, RaceState, RestartRace, SfxEvent, fmt_time, ordinal,
 };
-use crate::track::{NUM_CARS, TOTAL_LAPS, Track};
+use crate::track::{NUM_CARS, Track};
 use crate::util::hex;
+use crate::weather::Weather;
 
 // Fonts are compiled into the binary (see `embedded_asset!` calls in main.rs).
 const FONT_TITLE: &str = "embedded://asphalt_legend/fonts/RussoOne-Regular.ttf";
@@ -32,6 +33,20 @@ struct MenuRoot;
 
 #[derive(Component)]
 struct HudRoot;
+
+/// Full-screen lap-distance chooser shown after pressing START RACE.
+#[derive(Component)]
+struct LapSelectOverlay;
+
+/// Lap count attached to one of the distance buttons.
+#[derive(Component)]
+struct LapChoice {
+    laps: u32,
+}
+
+/// Top-centre HUD pill announcing rain or a wet track.
+#[derive(Component)]
+struct WeatherChip;
 
 #[derive(Component)]
 struct MenuButton {
@@ -57,6 +72,7 @@ enum HudTextKind {
     LastLap,
     Speed,
     NitroHint,
+    Weather,
     Countdown,
     Banner,
     FinishHeadline,
@@ -69,6 +85,9 @@ struct HudText(HudTextKind);
 
 #[derive(Component)]
 struct NitroFill;
+
+#[derive(Component)]
+struct NitroLabel;
 
 #[derive(Component)]
 struct MiniDot {
@@ -212,11 +231,53 @@ fn briefing_row(
 
 fn on_start_race(
     _: On<Activate>,
+    mut overlays: Query<&mut Node, With<LapSelectOverlay>>,
+    mut sfx: MessageWriter<SfxEvent>,
+) {
+    for mut overlay in &mut overlays {
+        overlay.display = Display::Flex;
+    }
+    sfx.write(SfxEvent::UiClick);
+}
+
+fn on_close_lap_select(
+    _: On<Activate>,
+    mut overlays: Query<&mut Node, With<LapSelectOverlay>>,
+    mut sfx: MessageWriter<SfxEvent>,
+) {
+    for mut overlay in &mut overlays {
+        overlay.display = Display::None;
+    }
+    sfx.write(SfxEvent::UiBack);
+}
+
+fn on_pick_laps(
+    event: On<Activate>,
+    choices: Query<&LapChoice>,
+    mut race: ResMut<RaceState>,
     mut next: ResMut<NextState<GameState>>,
     mut sfx: MessageWriter<SfxEvent>,
 ) {
+    let Ok(choice) = choices.get(event.entity) else {
+        return;
+    };
+    race.total_laps = choice.laps;
     next.set(GameState::Racing);
     sfx.write(SfxEvent::UiClick);
+}
+
+fn lap_choice_from_keys(keys: &ButtonInput<KeyCode>) -> Option<u32> {
+    if keys.just_pressed(KeyCode::Digit1) || keys.just_pressed(KeyCode::Numpad1) {
+        Some(1)
+    } else if keys.just_pressed(KeyCode::Digit3) || keys.just_pressed(KeyCode::Numpad3) {
+        Some(3)
+    } else if keys.just_pressed(KeyCode::Digit5) || keys.just_pressed(KeyCode::Numpad5) {
+        Some(5)
+    } else if keys.just_pressed(KeyCode::Digit0) || keys.just_pressed(KeyCode::Numpad0) {
+        Some(10)
+    } else {
+        None
+    }
 }
 
 fn on_quit(_: On<Activate>, mut exit: MessageWriter<AppExit>) {
@@ -345,7 +406,7 @@ pub fn setup_menu(mut commands: Commands, asset_server: Res<AssetServer>) {
                     },
                 ));
                 col.spawn((
-                    Text::new("SIX CARS. THREE LAPS. ONE SUNSET."),
+                    Text::new("SIX CARS. ONE SUNSET. YOUR RACE."),
                     tf(&asset_server, FONT_TITLE, 25.0),
                     TextColor(text_bright()),
                 ));
@@ -423,7 +484,7 @@ pub fn setup_menu(mut commands: Commands, asset_server: Res<AssetServer>) {
                         TextColor(cyan()),
                     ));
                     head.spawn((
-                        Text::new("3 LAPS  /  6 CARS"),
+                        Text::new("1-10 LAPS  /  6 CARS"),
                         tf(&asset_server, FONT_UI, 13.0),
                         TextColor(muted()),
                     ));
@@ -443,7 +504,7 @@ pub fn setup_menu(mut commands: Commands, asset_server: Res<AssetServer>) {
                     briefing_row(card, &asset_server, key, desc);
                 }
                 card.spawn((
-                    Text::new("Drift and hit glowing pads to charge nitro. Stay off the run-off to keep your speed."),
+                    Text::new("Nitro refills in 15s; drifting speeds it up. Hold SHIFT with at least 20% nitro to boost. Blue bottles +40%, rare yellow bottles refill fully; they respawn every lap."),
                     tf(&asset_server, FONT_UI, 13.5),
                     TextColor(muted()),
                     Node {
@@ -451,6 +512,89 @@ pub fn setup_menu(mut commands: Commands, asset_server: Res<AssetServer>) {
                         ..default()
                     },
                 ));
+            });
+
+            // --- Race distance selector (opened by START RACE) --------------
+            root.spawn((
+                LapSelectOverlay,
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: px(0.0),
+                    top: px(0.0),
+                    width: percent(100.0),
+                    height: percent(100.0),
+                    display: Display::None,
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    ..default()
+                },
+                BackgroundColor(Color::srgba(0.008, 0.012, 0.045, 0.74)),
+                ZIndex(100),
+            ))
+            .with_children(|overlay| {
+                overlay
+                    .spawn((
+                        card_node(700.0),
+                        BackgroundColor(Color::srgba(0.022, 0.032, 0.09, 1.0)),
+                        BorderColor::all(panel_border()),
+                    ))
+                    .with_children(|card| {
+                        card.spawn((
+                            Text::new("SELECT RACE DISTANCE"),
+                            tf(&asset_server, FONT_TITLE, 42.0),
+                            TextColor(Color::WHITE),
+                            shadow(4.0, 0.5),
+                        ));
+                        card.spawn((
+                            Text::new("How many laps around the sunset circuit?"),
+                            tf(&asset_server, FONT_UI, 17.0),
+                            TextColor(muted()),
+                        ));
+                        card.spawn(Node {
+                            flex_direction: FlexDirection::Row,
+                            column_gap: px(12.0),
+                            margin: UiRect::top(px(10.0)),
+                            ..default()
+                        })
+                        .with_children(|row| {
+                            for (laps, label) in [
+                                (1u32, "1 LAP"),
+                                (3, "3 LAPS"),
+                                (5, "5 LAPS"),
+                                (10, "10 LAPS"),
+                            ] {
+                                let button = spawn_button(
+                                    row,
+                                    &asset_server,
+                                    label,
+                                    146.0,
+                                    68.0,
+                                    21.0,
+                                    laps == 3,
+                                );
+                                row.commands()
+                                    .entity(button)
+                                    .insert(LapChoice { laps })
+                                    .observe(on_pick_laps);
+                            }
+                        });
+                        card.spawn((
+                            Text::new("Longer races (5 or 10 laps) can bring rain showers. Wet puddles make the road slippery."),
+                            tf(&asset_server, FONT_UI, 14.5),
+                            TextColor(hex("9be8ff")),
+                            Node {
+                                margin: UiRect::top(px(10.0)),
+                                ..default()
+                            },
+                        ));
+                        card.spawn((
+                            Text::new("1  ONE LAP      3  THREE LAPS      5  FIVE LAPS      0  TEN LAPS      ESC  BACK"),
+                            tf(&asset_server, FONT_UI, 13.5),
+                            TextColor(muted()),
+                        ));
+                        let back = spawn_button(card, &asset_server, "BACK", 190.0, 46.0, 19.0, false);
+                        card.commands().entity(back).observe(on_close_lap_select);
+                    });
             });
         });
 }
@@ -460,9 +604,30 @@ fn menu_hotkeys(
     mut next: ResMut<NextState<GameState>>,
     mut exit: MessageWriter<AppExit>,
     mut sfx: MessageWriter<SfxEvent>,
+    mut race: ResMut<RaceState>,
+    mut overlays: Query<&mut Node, With<LapSelectOverlay>>,
 ) {
+    let Some(mut overlay) = overlays.iter_mut().next() else {
+        return;
+    };
+    if overlay.display != Display::None {
+        // Lap-distance selector is open.
+        let chosen = lap_choice_from_keys(&keys).or_else(|| {
+            keys.just_pressed(KeyCode::Enter)
+                .then_some(race.total_laps.clamp(1, 10))
+        });
+        if let Some(laps) = chosen {
+            race.total_laps = laps;
+            next.set(GameState::Racing);
+            sfx.write(SfxEvent::UiClick);
+        } else if keys.just_pressed(KeyCode::Escape) {
+            overlay.display = Display::None;
+            sfx.write(SfxEvent::UiBack);
+        }
+        return;
+    }
     if keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::Space) {
-        next.set(GameState::Racing);
+        overlay.display = Display::Flex;
         sfx.write(SfxEvent::UiClick);
     }
     if keys.just_pressed(KeyCode::Escape) {
@@ -640,7 +805,7 @@ pub fn setup_hud(mut commands: Commands, asset_server: Res<AssetServer>, track: 
                 timing_row(panel, &asset_server, "LAST LAP", HudTextKind::LastLap, "--:--.--", text_bright());
             });
 
-            // --- Bottom-right: speed and nitro ------------------------------
+            // --- Bottom-right: speed ---------------------------------------
             root.spawn(Node {
                 position_type: PositionType::Absolute,
                 right: px(36.0),
@@ -683,59 +848,88 @@ pub fn setup_hud(mut commands: Commands, asset_server: Res<AssetServer>, track: 
                             },
                         ));
                     });
+            });
 
-                panel
+            // --- Bottom-left: nitrous / boost bar --------------------------
+            root.spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: px(32.0),
+                    bottom: px(44.0),
+                    width: px(310.0),
+                    padding: UiRect::axes(px(16.0), px(12.0)),
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(7.0),
+                    border: UiRect::all(px(1.0)),
+                    border_radius: BorderRadius::all(px(14.0)),
+                    ..default()
+                },
+                BackgroundColor(panel_bg()),
+                BorderColor::all(panel_border()),
+            ))
+            .with_children(|nitro| {
+                nitro
                     .spawn(Node {
-                        width: px(310.0),
-                        flex_direction: FlexDirection::Column,
-                        row_gap: px(6.0),
+                        width: percent(100.0),
+                        justify_content: JustifyContent::SpaceBetween,
+                        align_items: AlignItems::Center,
                         ..default()
                     })
-                    .with_children(|nitro| {
-                        nitro
-                            .spawn(Node {
+                    .with_children(|row| {
+                        row.spawn((
+                            Text::new("NITRO"),
+                            tf(&asset_server, FONT_UI, 16.0),
+                            TextColor(cyan()),
+                            NitroLabel,
+                        ));
+                        row.spawn((
+                            Text::new("READY - HOLD SHIFT"),
+                            tf(&asset_server, FONT_UI, 14.0),
+                            TextColor(cyan()),
+                            HudText(HudTextKind::NitroHint),
+                        ));
+                    });
+                nitro
+                    .spawn((
+                        Node {
+                            width: percent(100.0),
+                            height: px(18.0),
+                            border: UiRect::all(px(1.0)),
+                            border_radius: BorderRadius::MAX,
+                            overflow: Overflow::clip(),
+                            ..default()
+                        },
+                        BackgroundColor(Color::srgba(0.02, 0.03, 0.08, 0.85)),
+                        BorderColor::all(Color::srgba(0.8, 0.9, 1.0, 0.32)),
+                    ))
+                    .with_children(|bar| {
+                        bar.spawn((
+                            Node {
+                                position_type: PositionType::Absolute,
+                                left: px(0.0),
+                                top: px(0.0),
+                                bottom: px(0.0),
                                 width: percent(100.0),
-                                justify_content: JustifyContent::SpaceBetween,
-                                align_items: AlignItems::Center,
+                                border_radius: BorderRadius::MAX,
                                 ..default()
-                            })
-                            .with_children(|row| {
-                                row.spawn(hud_label(&asset_server, "NITRO", 15.0, cyan()));
-                                row.spawn((
-                                    Text::new("DRIFT TO CHARGE"),
-                                    tf(&asset_server, FONT_UI, 14.0),
-                                    TextColor(muted()),
-                                    HudText(HudTextKind::NitroHint),
-                                ));
-                            });
-                        nitro
-                            .spawn((
-                                Node {
-                                    width: percent(100.0),
-                                    height: px(16.0),
-                                    border: UiRect::all(px(1.0)),
-                                    border_radius: BorderRadius::MAX,
-                                    overflow: Overflow::clip(),
-                                    ..default()
-                                },
-                                BackgroundColor(Color::srgba(0.02, 0.03, 0.08, 0.85)),
-                                BorderColor::all(Color::srgba(0.8, 0.9, 1.0, 0.32)),
-                            ))
-                            .with_children(|bar| {
-                                bar.spawn((
-                                    Node {
-                                        position_type: PositionType::Absolute,
-                                        left: px(0.0),
-                                        top: px(0.0),
-                                        bottom: px(0.0),
-                                        width: percent(55.0),
-                                        border_radius: BorderRadius::MAX,
-                                        ..default()
-                                    },
-                                    BackgroundColor(cyan()),
-                                    NitroFill,
-                                ));
-                            });
+                            },
+                            BackgroundColor(cyan()),
+                            NitroFill,
+                        ));
+                        // Lock-out zone: the first 20% cannot start a nitro burn.
+                        bar.spawn((
+                            Node {
+                                position_type: PositionType::Absolute,
+                                left: px(0.0),
+                                top: px(0.0),
+                                bottom: px(0.0),
+                                width: percent(NITRO_MIN_ACTIVATION * 100.0),
+                                border: UiRect::right(px(2.0)),
+                                ..default()
+                            },
+                            BackgroundColor(Color::srgba(0.30, 0.035, 0.04, 0.42)),
+                            BorderColor::all(Color::srgba(1.0, 0.38, 0.32, 0.95)),
+                        ));
                     });
             });
 
@@ -816,6 +1010,40 @@ pub fn setup_hud(mut commands: Commands, asset_server: Res<AssetServer>, track: 
                             ));
                         }
                     });
+            });
+
+            // --- Weather chip (rain / wet track) ---------------------------
+            root.spawn((
+                WeatherChip,
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: px(0.0),
+                    right: px(0.0),
+                    top: px(26.0),
+                    display: Display::None,
+                    justify_content: JustifyContent::Center,
+                    ..default()
+                },
+            ))
+            .with_children(|row| {
+                row.spawn((
+                    Node {
+                        padding: UiRect::axes(px(16.0), px(8.0)),
+                        border: UiRect::all(px(1.0)),
+                        border_radius: BorderRadius::all(px(12.0)),
+                        ..default()
+                    },
+                    BackgroundColor(panel_bg()),
+                    BorderColor::all(Color::srgba(0.60, 0.85, 1.0, 0.50)),
+                ))
+                .with_children(|pill| {
+                    pill.spawn((
+                        Text::new(""),
+                        tf(&asset_server, FONT_UI, 15.0),
+                        TextColor(hex("9be8ff")),
+                        HudText(HudTextKind::Weather),
+                    ));
+                });
             });
 
             // --- Controls strip ---------------------------------------------
@@ -1207,23 +1435,43 @@ fn race_hotkeys(
     }
 }
 
+/// Low-nitro warning colour: flashing red below the 20% activation floor,
+/// then solid red at or below 10%.
+fn low_nitro_color(nitro: f32, elapsed: f32) -> Option<Color> {
+    if nitro <= NITRO_CRITICAL_LEVEL {
+        Some(hex("ff3b30"))
+    } else if nitro < NITRO_MIN_ACTIVATION {
+        if (elapsed * 9.0).sin() > 0.0 {
+            Some(hex("ff3b30"))
+        } else {
+            Some(hex("7a1c17"))
+        }
+    } else {
+        None
+    }
+}
+
 fn hud_text_update(
+    time: Res<Time>,
     race: Res<RaceState>,
+    weather: Res<Weather>,
     cars: Query<&Car>,
-    mut texts: Query<(&mut Text, &HudText)>,
+    mut texts: Query<(&mut Text, &HudText, &mut TextColor)>,
 ) {
     let Some(player) = cars.iter().find(|c| c.is_player) else {
         return;
     };
+    let elapsed = time.elapsed_secs();
+    let total_laps = race.total_laps.max(1);
     let mut sorted: Vec<&Car> = cars.iter().collect();
     sorted.sort_by_key(|c| c.place);
 
-    for (mut text, hud) in &mut texts {
+    for (mut text, hud, mut color) in &mut texts {
         let new_value = match hud.0 {
             HudTextKind::Position => player.place.to_string(),
             HudTextKind::PositionTotal => format!("/{}", NUM_CARS),
             HudTextKind::Lap => {
-                format!("{}/{}", (player.laps_done + 1).min(TOTAL_LAPS), TOTAL_LAPS)
+                format!("{}/{}", (player.laps_done + 1).min(total_laps), total_laps)
             }
             HudTextKind::RaceTime => fmt_time(race.race_time),
             HudTextKind::LapTime => match race.phase {
@@ -1248,15 +1496,25 @@ fn hud_text_update(
             }
             HudTextKind::NitroHint => {
                 if player.boosting {
-                    "NITRO ACTIVE".to_string()
-                } else if player.boost_timer > 0.0 {
-                    "PAD BOOST".to_string()
-                } else if player.offroad {
-                    "OFF TRACK".to_string()
-                } else if player.drifting {
-                    "DRIFT +NITRO".to_string()
+                    let left = player.nitro_time_left();
+                    if player.boost_ending() {
+                        format!("BOOST ENDING {left:.1}s")
+                    } else {
+                        format!("BOOSTING {left:.1}s")
+                    }
+                } else if player.nitro >= NITRO_MIN_ACTIVATION {
+                    "READY - HOLD SHIFT".to_string()
                 } else {
-                    "DRIFT TO CHARGE".to_string()
+                    format!("REFILLING {:.0}s", player.nitro_refill_seconds())
+                }
+            }
+            HudTextKind::Weather => {
+                if weather.raining {
+                    format!("RAIN  {:.0}s", weather.rain_remaining)
+                } else if weather.puddles_active {
+                    "WET TRACK - SLIPPERY PUDDLES".to_string()
+                } else {
+                    String::new()
                 }
             }
             HudTextKind::Countdown => match race.phase {
@@ -1296,7 +1554,7 @@ fn hud_text_update(
                     _ => match car.finish_time {
                         Some(t) => fmt_time(t),
                         None => {
-                            format!("LAP {}/{}", (car.laps_done + 1).min(TOTAL_LAPS), TOTAL_LAPS)
+                            format!("LAP {}/{}", (car.laps_done + 1).min(total_laps), total_laps)
                         }
                     },
                 },
@@ -1306,6 +1564,15 @@ fn hud_text_update(
 
         if text.0 != new_value {
             text.0 = new_value;
+        }
+        if matches!(hud.0, HudTextKind::NitroHint) {
+            color.0 = low_nitro_color(player.nitro, elapsed).unwrap_or_else(|| {
+                if player.boosting {
+                    hex("ffb347")
+                } else {
+                    cyan()
+                }
+            });
         }
     }
 }
@@ -1333,26 +1600,44 @@ fn hud_panels_update(
     }
 }
 
+fn hud_weather_chip_update(weather: Res<Weather>, mut chips: Query<&mut Node, With<WeatherChip>>) {
+    let show = weather.raining || weather.puddles_active;
+    let next = if show { Display::Flex } else { Display::None };
+    for mut node in &mut chips {
+        if node.display != next {
+            node.display = next;
+        }
+    }
+}
+
 fn hud_nitro_update(
+    time: Res<Time>,
     cars: Query<&Car>,
     mut fills: Query<(&mut Node, &mut BackgroundColor), With<NitroFill>>,
+    mut labels: Query<&mut TextColor, With<NitroLabel>>,
 ) {
     let Some(player) = cars.iter().find(|c| c.is_player) else {
         return;
     };
-    let width = percent(player.nitro.clamp(0.0, 1.0) * 100.0);
-    let color = if player.boosting {
-        hex("ff9a45")
-    } else if player.boost_timer > 0.0 {
-        hex("9af7ff")
-    } else if player.drifting {
-        hex("8df4ff")
-    } else {
-        cyan()
-    };
+    let nitro = player.nitro.clamp(0.0, 1.0);
+    let elapsed = time.elapsed_secs();
+    let warning = low_nitro_color(nitro, elapsed);
+    let width = percent(nitro * 100.0);
+    let color = warning.unwrap_or_else(|| {
+        if player.boosting {
+            hex("ff9a45")
+        } else if player.drifting {
+            hex("3ad6f0")
+        } else {
+            cyan()
+        }
+    });
     for (mut node, mut bg) in &mut fills {
         node.width = width;
         bg.0 = color;
+    }
+    for mut label in &mut labels {
+        label.0 = warning.unwrap_or_else(cyan);
     }
 }
 
@@ -1404,6 +1689,7 @@ pub fn register_ui_systems(app: &mut App) {
                 race_hotkeys,
                 hud_text_update,
                 hud_panels_update,
+                hud_weather_chip_update,
                 hud_nitro_update,
                 hud_minimap_update,
                 finish_rows_update,

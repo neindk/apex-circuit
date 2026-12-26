@@ -6,7 +6,7 @@ use std::f32::consts::TAU;
 use bevy::light::{CascadeShadowConfigBuilder, NotShadowCaster, NotShadowReceiver};
 use bevy::prelude::*;
 
-use crate::track::{BoostPad, HALF_WIDTH, SHOULDER_WIDTH, Track, WALL_OFFSET};
+use crate::track::{BottleKind, HALF_WIDTH, NitrousBottles, SHOULDER_WIDTH, Track, WALL_OFFSET};
 use crate::util::{MeshBuilder, Rng32, hex, linear, shade};
 
 const SKY_RADIUS: f32 = 2000.0;
@@ -86,6 +86,7 @@ pub fn setup_world(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     track: Res<Track>,
+    bottles: Res<NitrousBottles>,
 ) {
     setup_sky_and_light(&mut commands, &mut meshes, &mut materials, &track);
     setup_ground(&mut commands, &mut meshes, &mut materials);
@@ -95,7 +96,6 @@ pub fn setup_world(
         cyan: neon(&mut materials, hex("22e6ff"), 7.5),
         orange: neon(&mut materials, hex("ff8a3d"), 7.0),
         yellow: neon(&mut materials, hex("ffd447"), 6.5),
-        boost: neon(&mut materials, hex("35f2ff"), 9.0),
     };
 
     setup_track_meshes(
@@ -112,6 +112,7 @@ pub fn setup_world(
         &track,
         &neon_handles,
     );
+    setup_bottles(&mut commands, &mut meshes, &mut materials, &track, &bottles);
     setup_scenery(&mut commands, &mut meshes, &mut materials, &track);
 }
 
@@ -595,51 +596,161 @@ fn setup_track_meshes(
         MeshMaterial3d(neon_handles.cyan.clone()),
         Name::new("Neon Rail Right"),
     ));
-
-    // --- Boost pads ---------------------------------------------------------
-    let mut boost_mb = MeshBuilder::new();
-    for pad in &track.boost_pads {
-        add_boost_pad(&mut boost_mb, track, pad, white_v);
-    }
-    commands.spawn((
-        Mesh3d(meshes.add(boost_mb.build())),
-        MeshMaterial3d(neon_handles.boost.clone()),
-        Name::new("Boost Pads"),
-    ));
 }
 
-fn add_boost_pad(mb: &mut MeshBuilder, track: &Track, pad: &BoostPad, color: [f32; 4]) {
-    let s = &track.samples[pad.sample];
-    // 5 glowing bars spanning the pad area.
-    for k in 0..5 {
-        let along = -2.8 + k as f32 * 1.4;
-        let half_len = 0.28;
-        let lat0 = pad.lateral - 1.55;
-        let lat1 = pad.lateral + 1.55;
-        local_patch(
-            mb,
-            s,
-            lat0,
-            lat1,
-            along - half_len,
-            along + half_len,
-            0.075,
-            color,
-        );
-        // Small arrow-head chevrons on the outer edges.
-        for side in [-1.0f32, 1.0] {
-            let edge = pad.lateral + side * 1.72;
-            local_patch(
-                mb,
-                s,
-                edge - 0.07,
-                edge + 0.07,
-                along - 0.6,
-                along + 0.35,
-                0.075,
-                color,
-            );
+// ---------------------------------------------------------------------------
+// Nitrous bottles
+// ---------------------------------------------------------------------------
+
+const BOTTLE_SCALE: f32 = 0.9;
+const BOTTLE_HOVER: f32 = 0.30;
+const BOTTLE_BOB: f32 = 0.12;
+
+#[derive(Resource)]
+pub struct BottleMaterials {
+    blue: Handle<StandardMaterial>,
+    yellow: Handle<StandardMaterial>,
+}
+
+/// Root marker on a pick-up bottle entity.
+#[derive(Component)]
+pub struct BottleVisual {
+    index: usize,
+}
+
+/// Marker on the bottle parts that share the blue/yellow skin.
+#[derive(Component)]
+pub struct BottlePaint {
+    index: usize,
+}
+
+fn setup_bottles(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    track: &Track,
+    bottles: &NitrousBottles,
+) {
+    let blue = neon(materials, hex("2f8bff"), 5.5);
+    let yellow = neon(materials, hex("ffd23f"), 5.5);
+    let label = neon(materials, hex("f2fbff"), 2.4);
+    let cap = lit(materials, hex("181b2b"), 0.4, 0.6);
+
+    // Procedural bottle: body, shoulder, neck, valve cap and a bright label band.
+    let body = meshes.add(Cylinder::new(0.28, 0.95));
+    let shoulder = meshes.add(Cone::new(0.29, 0.32));
+    let neck = meshes.add(Cylinder::new(0.13, 0.24));
+    let valve = meshes.add(Cylinder::new(0.165, 0.14));
+    let band = meshes.add(Cylinder::new(0.295, 0.30));
+
+    for (index, spawn) in track.bottle_spawns.iter().enumerate() {
+        let s = &track.samples[spawn.sample];
+        let base_pos = s.pos + s.right * spawn.lateral;
+        let slot = bottles.slots.get(index);
+        let active = slot.is_some_and(|slot| slot.active);
+        let skin = match slot.map(|slot| slot.kind).unwrap_or(BottleKind::Blue) {
+            BottleKind::Blue => blue.clone(),
+            BottleKind::Yellow => yellow.clone(),
+        };
+        commands
+            .spawn((
+                BottleVisual { index },
+                Transform::from_translation(base_pos + Vec3::Y * BOTTLE_HOVER)
+                    .with_scale(Vec3::splat(BOTTLE_SCALE)),
+                if active {
+                    Visibility::Visible
+                } else {
+                    Visibility::Hidden
+                },
+                Name::new("Nitrous Bottle"),
+            ))
+            .with_children(|bottle| {
+                bottle.spawn((
+                    Mesh3d(body.clone()),
+                    MeshMaterial3d(skin.clone()),
+                    Transform::from_xyz(0.0, 0.95, 0.0),
+                    BottlePaint { index },
+                ));
+                bottle.spawn((
+                    Mesh3d(shoulder.clone()),
+                    MeshMaterial3d(skin.clone()),
+                    Transform::from_xyz(0.0, 1.585, 0.0),
+                    BottlePaint { index },
+                ));
+                bottle.spawn((
+                    Mesh3d(neck.clone()),
+                    MeshMaterial3d(skin),
+                    Transform::from_xyz(0.0, 1.80, 0.0),
+                    BottlePaint { index },
+                ));
+                bottle.spawn((
+                    Mesh3d(valve.clone()),
+                    MeshMaterial3d(cap.clone()),
+                    Transform::from_xyz(0.0, 1.95, 0.0),
+                ));
+                bottle.spawn((
+                    Mesh3d(band.clone()),
+                    MeshMaterial3d(label.clone()),
+                    Transform::from_xyz(0.0, 0.98, 0.0),
+                ));
+            });
+    }
+
+    commands.insert_resource(BottleMaterials { blue, yellow });
+}
+
+/// Show/hide bottles as they are collected and recolour respawned ones.
+pub fn sync_bottles(
+    bottles: Res<NitrousBottles>,
+    mats: Res<BottleMaterials>,
+    mut roots: Query<(&BottleVisual, &mut Visibility)>,
+    mut paints: Query<(&BottlePaint, &mut MeshMaterial3d<StandardMaterial>)>,
+) {
+    for (visual, mut visibility) in &mut roots {
+        let active = bottles
+            .slots
+            .get(visual.index)
+            .is_some_and(|slot| slot.active);
+        let next = if active {
+            Visibility::Visible
+        } else {
+            Visibility::Hidden
+        };
+        if *visibility != next {
+            *visibility = next;
         }
+    }
+    for (paint, mut material) in &mut paints {
+        let Some(slot) = bottles.slots.get(paint.index) else {
+            continue;
+        };
+        let target = match slot.kind {
+            BottleKind::Blue => &mats.blue,
+            BottleKind::Yellow => &mats.yellow,
+        };
+        if material.0 != *target {
+            material.0 = target.clone();
+        }
+    }
+}
+
+/// Spin and bob the bottles above their pick-up spots.
+pub fn animate_bottles(
+    time: Res<Time>,
+    track: Res<Track>,
+    mut roots: Query<(&BottleVisual, &mut Transform)>,
+) {
+    let t = time.elapsed_secs();
+    for (visual, mut transform) in &mut roots {
+        let Some(spawn) = track.bottle_spawns.get(visual.index) else {
+            continue;
+        };
+        let s = &track.samples[spawn.sample];
+        let phase = visual.index as f32 * 1.7;
+        transform.translation = s.pos
+            + s.right * spawn.lateral
+            + Vec3::Y * (BOTTLE_HOVER + (t * 2.1 + phase).sin() * BOTTLE_BOB);
+        transform.rotation = Quat::from_rotation_y(t * 1.5 + phase * 0.6);
     }
 }
 
@@ -648,7 +759,6 @@ struct TrackNeon {
     cyan: Handle<StandardMaterial>,
     orange: Handle<StandardMaterial>,
     yellow: Handle<StandardMaterial>,
-    boost: Handle<StandardMaterial>,
 }
 
 // ---------------------------------------------------------------------------

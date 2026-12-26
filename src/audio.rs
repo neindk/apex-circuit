@@ -23,7 +23,7 @@ pub struct GameAudio {
     pub finish: Handle<AudioSource>,
     pub win: Handle<AudioSource>,
     pub boost: Handle<AudioSource>,
-    pub pad: Handle<AudioSource>,
+    pub bottle: Handle<AudioSource>,
     pub crash: Handle<AudioSource>,
     pub click: Handle<AudioSource>,
     pub back: Handle<AudioSource>,
@@ -170,7 +170,7 @@ fn make_boost_whoosh() -> Vec<f32> {
     out
 }
 
-fn make_pad_chime() -> Vec<f32> {
+fn make_bottle_chime() -> Vec<f32> {
     let notes = [
         (midi(81.0), 0.075),
         (midi(88.0), 0.075),
@@ -441,7 +441,7 @@ pub fn setup_audio(mut commands: Commands, mut sources: ResMut<Assets<AudioSourc
         SFX_RATE,
     );
     let boost = add(make_boost_whoosh(), SFX_RATE);
-    let pad = add(make_pad_chime(), SFX_RATE);
+    let bottle = add(make_bottle_chime(), SFX_RATE);
     let crash = add(make_crash(), SFX_RATE);
     let click = add(make_click(1150.0, 0.055), SFX_RATE);
     let back = add(make_click(520.0, 0.085), SFX_RATE);
@@ -457,7 +457,7 @@ pub fn setup_audio(mut commands: Commands, mut sources: ResMut<Assets<AudioSourc
         finish,
         win,
         boost,
-        pad,
+        bottle,
         crash,
         click,
         back,
@@ -493,7 +493,7 @@ pub fn play_sfx(
             SfxEvent::Finish => (audio.finish.clone(), 0.6),
             SfxEvent::Win => (audio.win.clone(), 0.65),
             SfxEvent::Boost => (audio.boost.clone(), 0.42),
-            SfxEvent::BoostPad => (audio.pad.clone(), 0.5),
+            SfxEvent::Bottle => (audio.bottle.clone(), 0.5),
             SfxEvent::Crash => (audio.crash.clone(), 0.5),
             SfxEvent::UiClick => (audio.click.clone(), 0.35),
             SfxEvent::UiBack => (audio.back.clone(), 0.35),

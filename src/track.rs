@@ -3,13 +3,14 @@
 
 use bevy::prelude::*;
 
+use crate::util::Rng32;
+
 pub const HALF_WIDTH: f32 = 7.5;
 pub const SHOULDER_WIDTH: f32 = 4.0;
 /// Lateral offset of the barrier centre line.
 pub const WALL_OFFSET: f32 = HALF_WIDTH + SHOULDER_WIDTH + 0.45;
 /// How far a car's centre may stray before it touches the barrier.
 pub const CAR_LATERAL_LIMIT: f32 = WALL_OFFSET - 1.05;
-pub const TOTAL_LAPS: u32 = 3;
 pub const NUM_CARS: usize = 6;
 
 /// Control points (x, z) in metres, ordered clockwise on a top-down map.
@@ -48,10 +49,73 @@ pub struct TrackSample {
     pub racing_line: f32,
 }
 
+/// A pick-up spot for a nitrous bottle on the circuit.
 #[derive(Clone, Copy, Debug)]
-pub struct BoostPad {
+pub struct BottleSpawn {
     pub sample: usize,
     pub lateral: f32,
+}
+
+/// Blue bottles restore a fixed share of the tank; yellow bottles fill it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BottleKind {
+    Blue,
+    Yellow,
+}
+
+/// How much of the nitro tank a blue bottle restores (2 seconds of boost).
+pub const BLUE_BOTTLE_REFILL: f32 = 0.40;
+/// Chance that a bottle spawns as the full-refill yellow variant.
+pub const YELLOW_BOTTLE_CHANCE: f32 = 1.0 / 3.0;
+
+#[derive(Clone, Copy, Debug)]
+pub struct BottleSlot {
+    pub kind: BottleKind,
+    pub active: bool,
+}
+
+/// Runtime state of the nitrous bottles around the lap. Shared by all cars;
+/// collected bottles stay gone until the player completes a lap.
+#[derive(Resource, Debug)]
+pub struct NitrousBottles {
+    pub slots: Vec<BottleSlot>,
+    rng: Rng32,
+}
+
+impl NitrousBottles {
+    pub fn new(count: usize) -> Self {
+        let mut bottles = Self {
+            slots: Vec::new(),
+            rng: Rng32::new(0x9E37_79B9_7F4A_7C15),
+        };
+        bottles.reset(count);
+        bottles
+    }
+
+    /// Respawn every bottle and reroll its kind (about 1 in 3 are yellow).
+    pub fn reset(&mut self, count: usize) {
+        self.slots.clear();
+        for _ in 0..count {
+            let slot = self.roll_slot();
+            self.slots.push(slot);
+        }
+    }
+
+    /// Respawn all existing bottles for the next lap, rerolling their kinds.
+    pub fn respawn_all(&mut self) {
+        for i in 0..self.slots.len() {
+            self.slots[i] = self.roll_slot();
+        }
+    }
+
+    fn roll_slot(&mut self) -> BottleSlot {
+        let kind = if self.rng.chance(YELLOW_BOTTLE_CHANCE) {
+            BottleKind::Yellow
+        } else {
+            BottleKind::Blue
+        };
+        BottleSlot { kind, active: true }
+    }
 }
 
 #[derive(Resource, Debug)]
@@ -61,7 +125,7 @@ pub struct Track {
     pub center: Vec3,
     pub bounds_min: Vec2,
     pub bounds_max: Vec2,
-    pub boost_pads: Vec<BoostPad>,
+    pub bottle_spawns: Vec<BottleSpawn>,
 }
 
 impl Track {
@@ -162,7 +226,7 @@ impl Track {
             raw_samples[i].racing_line = (k * 240.0).clamp(-3.3, 3.3);
         }
 
-        // 5. Bounds, centre, boost pads.
+        // 5. Bounds, centre, nitrous bottle spawns.
         let mut min = Vec2::splat(f32::INFINITY);
         let mut max = Vec2::splat(f32::NEG_INFINITY);
         let mut center = Vec2::ZERO;
@@ -174,7 +238,7 @@ impl Track {
         }
         center /= n as f32;
 
-        let mut boost_pads = Vec::new();
+        let mut bottle_spawns = Vec::new();
         for fraction in [0.13f32, 0.36, 0.57, 0.80] {
             let base = (fraction * n as f32) as isize;
             // Pick the straightest sample within a small window.
@@ -191,7 +255,7 @@ impl Track {
                     best = idx;
                 }
             }
-            boost_pads.push(BoostPad {
+            bottle_spawns.push(BottleSpawn {
                 sample: best,
                 lateral: 0.0,
             });
@@ -203,7 +267,7 @@ impl Track {
             center: Vec3::new(center.x, 0.0, center.y),
             bounds_min: min,
             bounds_max: max,
-            boost_pads,
+            bottle_spawns,
         }
     }
 
@@ -344,7 +408,27 @@ mod tests {
                 assert!(d > 16.0, "track overlaps itself at {i} and {j}: {d}");
             }
         }
-        assert_eq!(track.boost_pads.len(), 4);
+        assert_eq!(track.bottle_spawns.len(), 4);
+    }
+
+    #[test]
+    fn bottles_respawn_and_reroll_with_about_one_in_three_yellow() {
+        let mut bottles = NitrousBottles::new(300);
+        assert_eq!(bottles.slots.len(), 300);
+        assert!(bottles.slots.iter().all(|s| s.active));
+        let yellow = bottles
+            .slots
+            .iter()
+            .filter(|s| s.kind == BottleKind::Yellow)
+            .count();
+        let blue = 300 - yellow;
+        assert!(blue > 0, "there should be blue bottles");
+        assert!(yellow > 60 && yellow < 160, "yellow count {yellow}");
+        // Collected bottles stay gone until the next lap.
+        bottles.slots[0].active = false;
+        bottles.slots[1].active = false;
+        bottles.respawn_all();
+        assert!(bottles.slots.iter().all(|s| s.active));
     }
 
     #[test]

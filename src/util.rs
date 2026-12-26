@@ -6,6 +6,7 @@ use bevy::prelude::*;
 use bevy::render::render_resource::PrimitiveTopology;
 
 /// Tiny deterministic xorshift RNG so the world looks the same every run.
+#[derive(Debug)]
 pub struct Rng32(u64);
 
 impl Rng32 {

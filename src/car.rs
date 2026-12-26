@@ -7,14 +7,33 @@ use bevy::prelude::*;
 
 use crate::race::{Paused, RacePhase, RaceState, SfxEvent};
 use crate::track::{
-    CAR_LATERAL_LIMIT, HALF_WIDTH, NUM_CARS, TOTAL_LAPS, Track, loop_delta, loop_distance,
+    BLUE_BOTTLE_REFILL, BottleKind, CAR_LATERAL_LIMIT, HALF_WIDTH, NUM_CARS, NitrousBottles, Track,
+    loop_delta, loop_distance,
 };
 use crate::util::{hex, shade};
+use crate::weather::{PuddleSpot, Weather};
 
 pub const WHEEL_RADIUS: f32 = 0.45;
 pub const TOP_SPEED: f32 = 66.0;
 const NITRO_TOP_SPEED: f32 = 89.0;
-const PAD_TOP_SPEED: f32 = 82.0;
+/// A full nitro tank burns for this many seconds.
+pub const BOOST_DURATION: f32 = 5.0;
+/// A fully empty nitro tank refills to full in this many seconds.
+pub const NITRO_REFILL_TIME: f32 = 15.0;
+/// The exhaust pipes glow red during the final seconds of a nitro boost.
+pub const BOOST_WARNING_TIME: f32 = 1.5;
+/// Minimum tank charge needed to start a nitro burn. A boost that is already
+/// running continues uninterrupted if the charge drops below this.
+pub const NITRO_MIN_ACTIVATION: f32 = 0.20;
+/// At or below this share the low-nitro display is solid red instead of
+/// flashing, and the exhaust flames taper away as the tank empties.
+pub const NITRO_CRITICAL_LEVEL: f32 = 0.10;
+const NITRO_DRAIN_RATE: f32 = 1.0 / BOOST_DURATION;
+const NITRO_REFILL_RATE: f32 = 1.0 / NITRO_REFILL_TIME;
+/// Extra refill rate while drifting.
+const NITRO_DRIFT_BONUS: f32 = 0.035;
+/// Reduced lateral grip while driving through a wet puddle.
+const PUDDLE_GRIP: f32 = 1.8;
 
 /// Debug/demo helper: when enabled the player car is driven by the AI brain.
 #[derive(Resource, Default)]
@@ -51,11 +70,10 @@ pub struct Car {
     pub vel: Vec3,
     pub steer_vis: f32,
 
-    // Arcade boost.
+    // Arcade boost. `nitro` is 0..1: while boosting it is the fraction of the
+    // 5-second burn left, otherwise it is the tank charge.
     pub nitro: f32,
     pub boosting: bool,
-    pub boost_timer: f32,
-    pub pad_cooldown: f32,
 
     // Race progress.
     pub track_idx: usize,
@@ -91,10 +109,8 @@ impl Car {
             yaw: 0.0,
             vel: Vec3::ZERO,
             steer_vis: 0.0,
-            nitro: 0.55,
+            nitro: 1.0,
             boosting: false,
-            boost_timer: 0.0,
-            pad_cooldown: 0.0,
             track_idx: 0,
             progress: 0.0,
             laps_done: 0,
@@ -125,6 +141,49 @@ impl Car {
         Vec3::new(self.yaw.cos(), 0.0, -self.yaw.sin())
     }
 
+    /// Seconds of nitro boost remaining (0 when nitro is not burning).
+    #[inline]
+    pub fn nitro_time_left(&self) -> f32 {
+        if self.boosting {
+            self.nitro * BOOST_DURATION
+        } else {
+            0.0
+        }
+    }
+
+    /// True during the final moments of a nitro boost, when the exhausts
+    /// glow red as a warning that the boost is about to end.
+    #[inline]
+    pub fn boost_ending(&self) -> bool {
+        self.boosting && self.nitro_time_left() <= BOOST_WARNING_TIME
+    }
+
+    /// Size of the exhaust flame while boosting: full until the last 10% of
+    /// charge, then shrinking smoothly to nothing at 0%.
+    #[inline]
+    pub fn flame_scale(&self) -> f32 {
+        if self.boosting {
+            (self.nitro / NITRO_CRITICAL_LEVEL).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Estimated seconds until the nitro tank is full again.
+    #[inline]
+    pub fn nitro_refill_seconds(&self) -> f32 {
+        if self.boosting {
+            return 0.0;
+        }
+        let rate = NITRO_REFILL_RATE
+            + if self.drifting {
+                NITRO_DRIFT_BONUS
+            } else {
+                0.0
+            };
+        (1.0 - self.nitro).clamp(0.0, 1.0) / rate
+    }
+
     pub fn reset_to_grid(&mut self, track: &Track) {
         let (idx, pos, yaw, progress) = track.grid_slot(self.slot);
         self.pos = pos;
@@ -132,10 +191,8 @@ impl Car {
         self.vel = Vec3::ZERO;
         self.steer_vis = 0.0;
         self.controls = Controls::default();
-        self.nitro = 0.55;
+        self.nitro = 1.0;
         self.boosting = false;
-        self.boost_timer = 0.0;
-        self.pad_cooldown = 0.0;
         self.track_idx = idx;
         self.progress = progress;
         self.laps_done = 0;
@@ -182,8 +239,19 @@ pub struct Wheel {
     pub front: bool,
 }
 
+/// Exhaust flame with its normal and warning (red) materials.
 #[derive(Component, Debug)]
-pub struct BoostFlame;
+pub struct BoostFlame {
+    normal: Handle<StandardMaterial>,
+    hot: Handle<StandardMaterial>,
+}
+
+/// Exhaust pipe marker with the normal and overheat (red warning) materials.
+#[derive(Component, Debug)]
+pub struct ExhaustPipe {
+    normal: Handle<StandardMaterial>,
+    hot: Handle<StandardMaterial>,
+}
 
 struct RosterEntry {
     name: &'static str,
@@ -371,6 +439,26 @@ pub fn spawn_vehicles(
             ),
             ..default()
         });
+        // Each car gets its own exhaust materials so the pipes and flames can
+        // glow red as the nitro boost runs out.
+        let flame_hot_mat = materials.add(StandardMaterial {
+            base_color: Color::BLACK,
+            emissive: LinearRgba::new(18.0, 0.45, 0.2, 1.0),
+            ..default()
+        });
+        let exhaust_mat = materials.add(StandardMaterial {
+            base_color: hex("1b1d28"),
+            metallic: 0.45,
+            perceptual_roughness: 0.42,
+            ..default()
+        });
+        let exhaust_hot_mat = materials.add(StandardMaterial {
+            base_color: hex("ff2a1a"),
+            emissive: LinearRgba::new(12.0, 0.3, 0.12, 1.0),
+            metallic: 0.2,
+            perceptual_roughness: 0.35,
+            ..default()
+        });
 
         let ai = if is_player {
             None
@@ -443,9 +531,13 @@ pub fn spawn_vehicles(
                     ));
                     root.spawn((
                         Mesh3d(exhaust.clone()),
-                        MeshMaterial3d(carbon.clone()),
+                        MeshMaterial3d(exhaust_mat.clone()),
                         Transform::from_xyz(side * 0.44, 0.48, 2.23)
                             .with_rotation(Quat::from_rotation_x(FRAC_PI_2)),
+                        ExhaustPipe {
+                            normal: exhaust_mat.clone(),
+                            hot: exhaust_hot_mat.clone(),
+                        },
                     ));
                     root.spawn((
                         Mesh3d(spoiler_leg.clone()),
@@ -456,10 +548,13 @@ pub fn spawn_vehicles(
                     root.spawn((
                         Mesh3d(flame.clone()),
                         MeshMaterial3d(flame_mat.clone()),
-                        Transform::from_xyz(side * 0.44, 0.48, 2.99)
+                        Transform::from_xyz(side * 0.44, 0.48, 3.05)
                             .with_rotation(Quat::from_rotation_x(FRAC_PI_2))
                             .with_scale(Vec3::splat(0.0001)),
-                        BoostFlame,
+                        BoostFlame {
+                            normal: flame_mat.clone(),
+                            hot: flame_hot_mat.clone(),
+                        },
                         NotShadowCaster,
                     ));
                 }
@@ -520,14 +615,18 @@ pub fn spawn_vehicles(
 struct StepOutcome {
     wall_hit: f32,
     boost_started: bool,
-    pad_hit: bool,
 }
 
-fn integrate_car(car: &mut Car, controls: Controls, track: &Track, dt: f32) -> StepOutcome {
+fn integrate_car(
+    car: &mut Car,
+    controls: Controls,
+    track: &Track,
+    puddles: &[PuddleSpot],
+    dt: f32,
+) -> StepOutcome {
     let mut outcome = StepOutcome {
         wall_hit: 0.0,
         boost_started: false,
-        pad_hit: false,
     };
 
     let fwd = car.forward();
@@ -541,25 +640,34 @@ fn integrate_car(car: &mut Car, controls: Controls, track: &Track, dt: f32) -> S
     car.steer_vis += (steer_target - car.steer_vis) * (1.0 - (-steer_rate * dt).exp());
 
     // --- Nitro & boost state ----------------------------------------------
-    let want_nitro = controls.nitro
+    // Nitro is a timed boost: it can be lit while at least
+    // NITRO_MIN_ACTIVATION remains, burns for up to BOOST_DURATION seconds
+    // (proportional to the charge) and is never interrupted while active.
+    let ignite = controls.nitro
+        && !car.boosting
+        && !car.finished
+        && car.nitro >= NITRO_MIN_ACTIVATION
         && controls.throttle > 0.1
-        && car.nitro > 0.001
-        && v_fwd > 3.0
-        && !car.finished;
-    outcome.boost_started = want_nitro && !car.boosting;
-    car.boosting = want_nitro;
-    if want_nitro {
-        car.nitro = (car.nitro - 0.25 * dt).max(0.0);
+        && v_fwd > 3.0;
+    if ignite {
+        car.boosting = true;
+        outcome.boost_started = true;
     }
-    car.boost_timer = (car.boost_timer - dt).max(0.0);
-    let boost_active = want_nitro || car.boost_timer > 0.0;
+    if car.boosting {
+        if car.finished {
+            car.boosting = false;
+        } else {
+            car.nitro = (car.nitro - NITRO_DRAIN_RATE * dt).max(0.0);
+            if car.nitro <= 0.0 {
+                car.boosting = false;
+            }
+        }
+    }
     let offroad = car.offroad;
 
     // --- Longitudinal forces ----------------------------------------------
-    let (top, accel) = if want_nitro {
+    let (top, accel) = if car.boosting {
         (NITRO_TOP_SPEED, 44.0)
-    } else if car.boost_timer > 0.0 {
-        (PAD_TOP_SPEED, 40.0)
     } else if offroad {
         (TOP_SPEED * 0.52, 17.0)
     } else {
@@ -603,7 +711,10 @@ fn integrate_car(car: &mut Car, controls: Controls, track: &Track, dt: f32) -> S
     // --- Lateral grip & drifting ------------------------------------------
     let speed_ratio = (v_fwd.abs() / TOP_SPEED).clamp(0.0, 1.0);
     let handbrake_drift = controls.handbrake && v_fwd.abs() > 6.0;
-    let grip = if handbrake_drift {
+    let wet = puddles.iter().any(|puddle| puddle.contains(track, car.pos));
+    let grip = if wet {
+        PUDDLE_GRIP
+    } else if handbrake_drift {
         1.55
     } else if offroad {
         3.3
@@ -619,10 +730,11 @@ fn integrate_car(car: &mut Car, controls: Controls, track: &Track, dt: f32) -> S
 
     let drifting = handbrake_drift || (v_lat.abs() > 5.0 && v_fwd.abs() > 13.0);
     car.drifting = drifting;
-    if drifting && !boost_active {
-        car.nitro = (car.nitro + 0.095 * dt).min(1.0);
-    } else if !boost_active {
-        car.nitro = (car.nitro + 0.012 * dt).min(1.0);
+    if !car.boosting {
+        // Automatic refill: empty to full in NITRO_REFILL_TIME seconds,
+        // quicker while drifting.
+        let refill = NITRO_REFILL_RATE + if drifting { NITRO_DRIFT_BONUS } else { 0.0 };
+        car.nitro = (car.nitro + refill * dt).min(1.0);
     }
 
     // Recompose using the current heading, then rotate the car. The velocity
@@ -655,7 +767,6 @@ fn integrate_car(car: &mut Car, controls: Controls, track: &Track, dt: f32) -> S
     car.pitch = car.pitch.clamp(-0.04, 0.04);
 
     // --- Track boundary & surface -----------------------------------------
-    let n = track.len();
     let idx = track.nearest(car.pos, car.track_idx, 14);
     let mut lateral = track.lateral_at(car.pos, idx);
     let s = &track.samples[idx];
@@ -675,21 +786,39 @@ fn integrate_car(car: &mut Car, controls: Controls, track: &Track, dt: f32) -> S
     car.offroad = lateral.abs() > HALF_WIDTH + 0.55;
     car.track_idx = idx;
 
-    // --- Boost pads --------------------------------------------------------
-    car.pad_cooldown = (car.pad_cooldown - dt).max(0.0);
-    if !car.offroad && car.pad_cooldown <= 0.0 {
-        for pad in &track.boost_pads {
-            if loop_distance(idx, pad.sample, n) <= 1 && (lateral - pad.lateral).abs() < 2.0 {
-                car.nitro = (car.nitro + 0.30).min(1.0);
-                car.boost_timer = car.boost_timer.max(1.55);
-                car.pad_cooldown = 2.0;
-                outcome.pad_hit = true;
-                break;
-            }
-        }
-    }
+    car.offroad = lateral.abs() > HALF_WIDTH + 0.55;
+    car.track_idx = idx;
 
     outcome
+}
+
+/// Pick up a nitrous bottle if the car is driving through an active one.
+fn collect_bottles(
+    car: &mut Car,
+    track: &Track,
+    bottles: &mut NitrousBottles,
+) -> Option<BottleKind> {
+    if car.offroad || car.finished {
+        return None;
+    }
+    let idx = car.track_idx;
+    let lateral = track.lateral_at(car.pos, idx);
+    let n = track.len();
+    for (spawn, slot) in track.bottle_spawns.iter().zip(bottles.slots.iter_mut()) {
+        if !slot.active {
+            continue;
+        }
+        if loop_distance(idx, spawn.sample, n) <= 1 && (lateral - spawn.lateral).abs() < 2.0 {
+            slot.active = false;
+            let kind = slot.kind;
+            car.nitro = match kind {
+                BottleKind::Blue => (car.nitro + BLUE_BOTTLE_REFILL).min(1.0),
+                BottleKind::Yellow => 1.0,
+            };
+            return Some(kind);
+        }
+    }
+    None
 }
 
 /// Driving brain for one AI car.
@@ -796,7 +925,7 @@ fn ai_drive(
 
     let handbrake = diff.abs() > 0.62 && speed > 22.0;
     let nitro = ai.aggression > 0.35
-        && car.nitro > 0.42
+        && car.nitro >= 1.0 - 1e-4
         && max_k < 0.0045
         && here_k < 0.004
         && speed > 28.0
@@ -833,6 +962,8 @@ pub fn vehicle_physics(
     autopilot: Res<Autopilot>,
     keys: Res<ButtonInput<KeyCode>>,
     time: Res<Time<Fixed>>,
+    weather: Res<Weather>,
+    mut bottles: ResMut<NitrousBottles>,
     mut sfx: MessageWriter<SfxEvent>,
 ) {
     if paused.0 || race.phase != RacePhase::Racing {
@@ -846,6 +977,8 @@ pub fn vehicle_physics(
     }
     let n = track.len();
     let race_time = race.race_time;
+    let total_laps = race.total_laps.max(1);
+    let active_puddles = weather.active_puddles();
 
     // Manual reset for the player.
     if keys.just_pressed(KeyCode::KeyR) {
@@ -921,16 +1054,21 @@ pub fn vehicle_physics(
         old_idx.push(car.track_idx);
         car.controls = controls[i];
         car.crash_cooldown = (car.crash_cooldown - dt).max(0.0);
-        let outcome = integrate_car(car, controls[i], &track, dt);
+        let outcome = integrate_car(car, controls[i], &track, active_puddles, dt);
+        let picked = collect_bottles(car, &track, &mut bottles);
 
         if car.is_player {
             if outcome.boost_started {
                 sfx.write(SfxEvent::Boost);
                 race.shake = race.shake.max(0.18);
             }
-            if outcome.pad_hit {
-                sfx.write(SfxEvent::BoostPad);
-                race.shake = race.shake.max(0.22);
+            if let Some(kind) = picked {
+                sfx.write(SfxEvent::Bottle);
+                let kick = match kind {
+                    BottleKind::Blue => 0.16,
+                    BottleKind::Yellow => 0.28,
+                };
+                race.shake = race.shake.max(kick);
             }
             if outcome.wall_hit > 6.5 && car.crash_cooldown <= 0.0 {
                 sfx.write(SfxEvent::Crash);
@@ -1015,19 +1153,23 @@ pub fn vehicle_physics(
                 Some(b) => b.min(lap_time),
                 None => lap_time,
             });
-            if car.laps_done >= TOTAL_LAPS {
+            if car.laps_done >= total_laps {
                 car.finished = true;
                 car.finish_time = Some(race_time);
             } else if car.is_player {
-                if car.laps_done == TOTAL_LAPS - 1 {
+                if car.laps_done == total_laps - 1 {
                     race.banner_text = "FINAL LAP".to_string();
                     race.banner_timer = 2.2;
                     sfx.write(SfxEvent::FinalLap);
                 } else {
-                    race.banner_text = format!("LAP {} / {}", car.laps_done + 1, TOTAL_LAPS);
+                    race.banner_text = format!("LAP {} / {}", car.laps_done + 1, total_laps);
                     race.banner_timer = 2.2;
                     sfx.write(SfxEvent::Lap);
                 }
+            }
+            if car.is_player && !car.finished {
+                // Fresh nitrous bottles are waiting for the next lap.
+                bottles.respawn_all();
             }
         }
 
@@ -1077,20 +1219,53 @@ pub fn sync_wheels(cars: Query<&Car>, mut wheels: Query<(&ChildOf, &Wheel, &mut 
 pub fn sync_flames(
     time: Res<Time>,
     cars: Query<&Car>,
-    mut flames: Query<(&ChildOf, &BoostFlame, &mut Transform)>,
+    mut flames: Query<(
+        &ChildOf,
+        &BoostFlame,
+        &mut Transform,
+        &mut MeshMaterial3d<StandardMaterial>,
+    )>,
 ) {
     let t = time.elapsed_secs();
-    for (child_of, _, mut transform) in &mut flames {
+    for (child_of, flame, mut transform, mut material) in &mut flames {
         let Ok(car) = cars.get(child_of.parent()) else {
             continue;
         };
-        let active = car.boosting || car.boost_timer > 0.0;
-        if active {
+        let warning = car.boost_ending();
+        let target = if warning { &flame.hot } else { &flame.normal };
+        if material.0 != *target {
+            material.0 = target.clone();
+        }
+        let scale = car.flame_scale();
+        if scale > 0.0 {
             let flicker = 1.0 + 0.18 * (t * 43.0 + car.slot as f32 * 1.7).sin();
-            let base = if car.boosting { 1.0 } else { 0.78 };
-            transform.scale = Vec3::new(base, base, base * flicker);
+            transform.scale = Vec3::new(scale, scale, scale * flicker);
         } else {
             transform.scale = Vec3::splat(0.0001);
+        }
+    }
+}
+
+/// Turn a car's exhaust pipes red while its nitro boost is about to end.
+pub fn sync_exhausts(
+    cars: Query<&Car>,
+    mut pipes: Query<(
+        &ChildOf,
+        &ExhaustPipe,
+        &mut MeshMaterial3d<StandardMaterial>,
+    )>,
+) {
+    for (child_of, pipe, mut material) in &mut pipes {
+        let Ok(car) = cars.get(child_of.parent()) else {
+            continue;
+        };
+        let target = if car.boost_ending() {
+            &pipe.hot
+        } else {
+            &pipe.normal
+        };
+        if material.0 != *target {
+            material.0 = target.clone();
         }
     }
 }
@@ -1098,6 +1273,7 @@ pub fn sync_flames(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::track::BottleSlot;
 
     fn test_car(track: &Track) -> Car {
         let mut car = Car::new(5, "YOU", true, None);
@@ -1115,7 +1291,7 @@ mod tests {
             ..default()
         };
         for _ in 0..120 * 12 {
-            let _ = integrate_car(&mut car, controls, &track, dt);
+            let _ = integrate_car(&mut car, controls, &track, &[], dt);
             // Keep the test car on the centre line so it never hits a barrier.
             let s = &track.samples[track.nearest_global(car.pos)];
             let lat = (car.pos - s.pos).dot(s.right);
@@ -1137,7 +1313,7 @@ mod tests {
             ..default()
         };
         for _ in 0..120 {
-            let _ = integrate_car(&mut car, controls, &track, 1.0 / 120.0);
+            let _ = integrate_car(&mut car, controls, &track, &[], 1.0 / 120.0);
         }
         // Facing -Z, turning right means heading toward +X.
         assert!(car.forward().x > 0.1, "forward {:?}", car.forward());
@@ -1158,6 +1334,7 @@ mod tests {
                     ..default()
                 },
                 &track,
+                &[],
                 dt,
             );
         }
@@ -1170,9 +1347,209 @@ mod tests {
                     ..default()
                 },
                 &track,
+                &[],
                 dt,
             );
         }
         assert!(car.speed < -5.0, "reverse speed {}", car.speed);
+    }
+
+    #[test]
+    fn nitro_boost_lasts_five_seconds_then_refills_in_fifteen() {
+        let track = Track::new();
+        let mut car = test_car(&track);
+        assert!((car.nitro - 1.0).abs() < 1e-6, "tank starts full");
+        let dt = 1.0 / 120.0;
+
+        // Light nitro from the grid.
+        car.vel = car.forward() * 40.0;
+        let controls = Controls {
+            throttle: 1.0,
+            nitro: true,
+            ..default()
+        };
+        let outcome = integrate_car(&mut car, controls, &track, &[], dt);
+        assert!(
+            outcome.boost_started,
+            "nitro should ignite from a full tank"
+        );
+        assert!(car.boosting);
+
+        // Keep the car in place so only the boost timer matters.
+        let mut boost_time = dt;
+        let mut warning_at = None;
+        for _ in 0..120 * 8 {
+            car.vel = Vec3::ZERO;
+            let _ = integrate_car(&mut car, controls, &track, &[], dt);
+            if car.boost_ending() && warning_at.is_none() {
+                warning_at = Some(boost_time);
+            }
+            if !car.boosting {
+                break;
+            }
+            boost_time += dt;
+        }
+        assert!(
+            (boost_time - BOOST_DURATION).abs() < 0.05,
+            "boost lasted {boost_time}s"
+        );
+        assert!(!car.boosting, "boost should end by itself");
+        assert!(car.nitro < 0.02, "tank should be empty, got {}", car.nitro);
+        let warning_at = warning_at.expect("boost should enter its ending phase");
+        assert!(
+            (warning_at - (BOOST_DURATION - BOOST_WARNING_TIME)).abs() < 0.05,
+            "exhaust warning started at {warning_at}s"
+        );
+
+        // Release nitro and let the tank refill while stationary.
+        car.nitro = 0.0;
+        car.vel = Vec3::ZERO;
+        let mut refill_time = 0.0;
+        for _ in 0..120 * 20 {
+            let _ = integrate_car(&mut car, Controls::default(), &track, &[], dt);
+            refill_time += dt;
+            if car.nitro >= 1.0 - 1e-5 {
+                break;
+            }
+        }
+        assert!(
+            (refill_time - NITRO_REFILL_TIME).abs() < 0.05,
+            "refill took {refill_time}s"
+        );
+    }
+
+    #[test]
+    fn blue_and_yellow_bottles_refill_nitro_and_deactivate() {
+        let track = Track::new();
+        let mut bottles = NitrousBottles::new(track.bottle_spawns.len());
+        let mut car = test_car(&track);
+
+        let place_on = |car: &mut Car, index: usize| {
+            let spawn = track.bottle_spawns[index];
+            let s = &track.samples[spawn.sample];
+            car.pos = s.pos + s.right * spawn.lateral;
+            car.track_idx = spawn.sample;
+            car.offroad = false;
+            car.finished = false;
+        };
+
+        // Blue bottle: restores BLUE_BOTTLE_REFILL (40% = 2 seconds).
+        bottles.slots[0] = BottleSlot {
+            kind: BottleKind::Blue,
+            active: true,
+        };
+        place_on(&mut car, 0);
+        car.nitro = 0.20;
+        assert_eq!(
+            collect_bottles(&mut car, &track, &mut bottles),
+            Some(BottleKind::Blue)
+        );
+        assert!((car.nitro - 0.60).abs() < 1e-5, "nitro {}", car.nitro);
+        assert!(!bottles.slots[0].active);
+        assert_eq!(collect_bottles(&mut car, &track, &mut bottles), None);
+
+        // Yellow bottle: fills the tank completely.
+        bottles.slots[1] = BottleSlot {
+            kind: BottleKind::Yellow,
+            active: true,
+        };
+        place_on(&mut car, 1);
+        car.nitro = 0.15;
+        assert_eq!(
+            collect_bottles(&mut car, &track, &mut bottles),
+            Some(BottleKind::Yellow)
+        );
+        assert!((car.nitro - 1.0).abs() < 1e-6, "nitro {}", car.nitro);
+        assert!(!bottles.slots[1].active);
+
+        // Respawning makes every bottle available again.
+        bottles.respawn_all();
+        assert!(bottles.slots.iter().all(|slot| slot.active));
+    }
+
+    #[test]
+    fn nitro_needs_twenty_percent_to_ignite_but_never_cuts_out() {
+        let track = Track::new();
+        let dt = 1.0 / 120.0;
+        let controls = Controls {
+            throttle: 1.0,
+            nitro: true,
+            ..default()
+        };
+
+        // Below 20%: pressing Shift must not light nitro.
+        let mut car = test_car(&track);
+        car.nitro = NITRO_MIN_ACTIVATION - 0.02;
+        car.vel = car.forward() * 40.0;
+        let outcome = integrate_car(&mut car, controls, &track, &[], dt);
+        assert!(!outcome.boost_started);
+        assert!(!car.boosting);
+
+        // Exactly 20%: activation is allowed.
+        let mut car = test_car(&track);
+        car.nitro = NITRO_MIN_ACTIVATION;
+        car.vel = car.forward() * 40.0;
+        let outcome = integrate_car(&mut car, controls, &track, &[], dt);
+        assert!(outcome.boost_started);
+        assert!(car.boosting);
+
+        // Once lit from before the 20% line, the burn runs down to 0%
+        // uninterrupted, with the flame tapering off below 10%.
+        let mut car = test_car(&track);
+        car.vel = car.forward() * 40.0;
+        let outcome = integrate_car(&mut car, controls, &track, &[], dt);
+        assert!(outcome.boost_started);
+        let mut burned_below_twenty = false;
+        let mut flame_shrank = false;
+        for _ in 0..120 * 6 {
+            car.vel = Vec3::ZERO;
+            let _ = integrate_car(&mut car, controls, &track, &[], dt);
+            if !car.boosting {
+                break;
+            }
+            if car.nitro < NITRO_MIN_ACTIVATION {
+                burned_below_twenty = true;
+            }
+            if car.nitro < NITRO_CRITICAL_LEVEL {
+                let scale = car.flame_scale();
+                assert!((0.0..1.0).contains(&scale), "flame scale {scale}");
+                flame_shrank = true;
+            }
+        }
+        assert!(burned_below_twenty, "boost must burn through the 20% line");
+        assert!(flame_shrank, "flame must shrink below 10%");
+        assert!(!car.boosting);
+        assert_eq!(car.flame_scale(), 0.0);
+    }
+
+    #[test]
+    fn puddles_make_the_road_slippery() {
+        let track = Track::new();
+        let puddle = PuddleSpot {
+            sample: 0,
+            lateral: 0.0,
+            half_len: 4.0,
+            half_width: 3.0,
+        };
+        let s = &track.samples[0];
+        let slide = |puddles: &[PuddleSpot]| -> f32 {
+            let mut car = test_car(&track);
+            car.pos = s.pos;
+            car.track_idx = 0;
+            car.yaw = track.yaw_of(0);
+            let right = car.right_vec();
+            car.vel = right * 12.0;
+            let dt = 1.0 / 120.0;
+            for _ in 0..30 {
+                let _ = integrate_car(&mut car, Controls::default(), &track, puddles, dt);
+            }
+            car.vel.dot(right).abs()
+        };
+        let dry = slide(&[]);
+        let wet = slide(&[puddle]);
+        assert!(
+            wet > dry * 1.8,
+            "expected a much longer slide in the puddle: dry {dry}, wet {wet}"
+        );
     }
 }

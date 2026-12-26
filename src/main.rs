@@ -7,6 +7,7 @@ mod race;
 mod track;
 mod ui;
 mod util;
+mod weather;
 mod world;
 
 use bevy::asset::embedded_asset;
@@ -15,13 +16,17 @@ use bevy::render::view::screenshot::{Screenshot, save_to_disk};
 use bevy::window::{WindowResizeConstraints, WindowResolution};
 
 use crate::race::{GameState, Paused, RaceState, RestartRace, SfxEvent};
-use crate::track::Track;
+use crate::track::{NitrousBottles, Track};
+use crate::weather::Weather;
 
 fn main() {
     let auto_race = std::env::var("APEX_START")
         .map(|v| v == "Racing")
         .unwrap_or(false);
 
+    let track = Track::new();
+    let bottles = NitrousBottles::new(track.bottle_spawns.len());
+    let weather = Weather::new(&track);
     let mut app = App::new();
     app.add_plugins(DefaultPlugins.set(WindowPlugin {
         primary_window: Some(Window {
@@ -45,7 +50,9 @@ fn main() {
     embedded_asset!(app, "fonts/ChakraPetch-Bold.ttf");
 
     app.insert_resource(ClearColor(Color::srgb(0.04, 0.035, 0.11)))
-        .insert_resource(Track::new())
+        .insert_resource(track)
+        .insert_resource(bottles)
+        .insert_resource(weather)
         .insert_resource(Time::<Fixed>::from_hz(120.0))
         .insert_state(if auto_race {
             GameState::Racing
@@ -64,6 +71,7 @@ fn main() {
             Startup,
             (
                 world::setup_world,
+                weather::setup_weather_visuals,
                 car::spawn_vehicles,
                 camera::setup_camera,
                 audio::setup_audio,
@@ -76,6 +84,7 @@ fn main() {
             FixedUpdate,
             (
                 race::tick_race_clock,
+                weather::tick_weather,
                 car::vehicle_physics,
                 race::update_standings_and_finish,
             )
@@ -88,6 +97,11 @@ fn main() {
                 car::sync_car_transforms,
                 car::sync_wheels,
                 car::sync_flames,
+                car::sync_exhausts,
+                world::sync_bottles,
+                world::animate_bottles,
+                weather::sync_puddle_visibility,
+                weather::animate_rain,
                 camera::update_camera,
                 audio::update_audio,
                 audio::play_sfx,
@@ -124,6 +138,26 @@ mod debug_tools {
     pub fn register(app: &mut App) {
         if std::env::var("APEX_AUTOPILOT").is_ok() {
             app.world_mut().resource_mut::<car::Autopilot>().0 = true;
+        }
+        if let Ok(view) = std::env::var("APEX_CAMERA") {
+            let view = match view.to_ascii_lowercase().as_str() {
+                "close" => camera::CameraView::Close,
+                "first" | "firstperson" | "first-person" => camera::CameraView::FirstPerson,
+                _ => camera::CameraView::Chase,
+            };
+            *app.world_mut().resource_mut::<camera::CameraView>() = view;
+        }
+        if let Ok(laps) = std::env::var("APEX_LAPS")
+            && let Ok(laps) = laps.parse::<u32>()
+            && laps > 0
+        {
+            app.world_mut().resource_mut::<RaceState>().total_laps = laps;
+        }
+        if let Ok(raw) = std::env::var("APEX_RAIN") {
+            let at = raw.parse::<f32>().unwrap_or(5.0);
+            app.world_mut()
+                .resource_mut::<weather::Weather>()
+                .force_rain_at(at);
         }
         if let Ok(speed) = std::env::var("APEX_SPEED")
             && let Ok(speed) = speed.parse::<f32>()

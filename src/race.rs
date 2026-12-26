@@ -3,7 +3,11 @@
 use bevy::prelude::*;
 
 use crate::car::Car;
-use crate::track::Track;
+use crate::track::{NitrousBottles, Track};
+use crate::weather::Weather;
+
+/// Default race distance when nothing else has been selected.
+pub const DEFAULT_LAPS: u32 = 3;
 
 #[derive(States, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum GameState {
@@ -22,6 +26,8 @@ pub enum RacePhase {
 
 #[derive(Resource, Debug)]
 pub struct RaceState {
+    /// Selected race distance (1, 3, 5 or 10 laps).
+    pub total_laps: u32,
     pub phase: RacePhase,
     pub countdown: f32,
     pub last_count: i32,
@@ -39,6 +45,7 @@ pub struct RaceState {
 impl Default for RaceState {
     fn default() -> Self {
         Self {
+            total_laps: DEFAULT_LAPS,
             phase: RacePhase::Countdown,
             countdown: 3.0,
             last_count: 4,
@@ -69,7 +76,7 @@ pub enum SfxEvent {
     Finish,
     Win,
     Boost,
-    BoostPad,
+    Bottle,
     Crash,
     UiClick,
     UiBack,
@@ -81,12 +88,20 @@ pub fn reset_all(
     cars: &mut Query<&mut Car>,
     race: &mut RaceState,
     paused: &mut Paused,
+    bottles: &mut NitrousBottles,
+    weather: &mut Weather,
 ) {
+    let laps = race.total_laps.max(1);
     for mut car in cars.iter_mut() {
         car.reset_to_grid(track);
     }
-    *race = RaceState::default();
+    *race = RaceState {
+        total_laps: laps,
+        ..default()
+    };
     paused.0 = false;
+    bottles.reset(track.bottle_spawns.len());
+    weather.reset(laps);
 }
 
 pub fn reset_race_on_enter(
@@ -94,16 +109,28 @@ pub fn reset_race_on_enter(
     mut cars: Query<&mut Car>,
     mut race: ResMut<RaceState>,
     mut paused: ResMut<Paused>,
+    mut bottles: ResMut<NitrousBottles>,
+    mut weather: ResMut<Weather>,
 ) {
-    reset_all(&track, &mut cars, &mut race, &mut paused);
+    reset_all(
+        &track,
+        &mut cars,
+        &mut race,
+        &mut paused,
+        &mut bottles,
+        &mut weather,
+    );
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn handle_restart(
     mut messages: MessageReader<RestartRace>,
     track: Res<Track>,
     mut cars: Query<&mut Car>,
     mut race: ResMut<RaceState>,
     mut paused: ResMut<Paused>,
+    mut bottles: ResMut<NitrousBottles>,
+    mut weather: ResMut<Weather>,
     mut sfx: MessageWriter<SfxEvent>,
 ) {
     let mut requested = false;
@@ -111,7 +138,14 @@ pub fn handle_restart(
         requested = true;
     }
     if requested {
-        reset_all(&track, &mut cars, &mut race, &mut paused);
+        reset_all(
+            &track,
+            &mut cars,
+            &mut race,
+            &mut paused,
+            &mut bottles,
+            &mut weather,
+        );
         sfx.write(SfxEvent::UiClick);
     }
 }

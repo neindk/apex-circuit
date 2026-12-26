@@ -1,7 +1,7 @@
 # Apex Circuit
 
 An original single-player 3D arcade racing game written in **Rust** with **Bevy 0.20**.
-Six cars, three laps, one sunset: start last on the grid, drift through the corners, burn nitro on the straights and chase down five AI rivals.
+Six cars, one sunset, and your choice of **1, 3, 5 or 10 laps**: start last on the grid, grab nitrous bottles, drift through the corners, burn nitro on the straights and chase down five AI rivals — and in longer races, watch for rain showers that leave slippery puddles on the road.
 
 ![Apex Circuit menu](docs/screenshots/menu.png)
 
@@ -35,13 +35,15 @@ Bevy gives us a pure-Rust, single-command build and first-class Metal/DX12 rende
 
 - **Procedural sunset coast circuit** — a ~1 km closed circuit resampled from a Catmull-Rom spline, with kerbs, lane markings, a checkered start/finish gantry, neon-lit barriers, overhead gates, grandstands, trees, blossom trees, rocks, rolling hills, distant mountains, a gradient sky dome and a glowing low sun. Everything is generated at startup.
 - **Arcade driving model** — 120 Hz fixed-step physics with acceleration, braking/reverse, speed-sensitive steering, handbrake drifting, lateral grip loss, body roll/pitch and collision response.
-- **Nitro, drift charging and boost pads** — hold `Shift` to burn nitro (top speed rises from ~238 km/h to ~320 km/h); drifting and driving over glowing cyan pads recharge it. Four pads are placed around the lap.
+- **Nitro, nitrous bottles and low-fuel rules** — hold `Shift` with at least 20% nitro to light a boost that burns for up to 5 seconds (top speed rises from ~238 km/h to ~320 km/h). Below 20% activation is locked out (the left-side bar marks that 0–20% zone); the display flashes red below 20%, stays solid red at ≤10%, and the exhaust flames shrink away from 10% down to 0%. Exhaust pipes and flames also turn red during the final 1.5 seconds. The bar refills automatically in 15 seconds (faster while drifting).
+- **Nitrous bottles** — instead of boost pads, four glowing 3D bottles sit on the straightest parts of the lap. Blue bottles refill 40% of the tank (2 seconds of boost); about 1 in 3 bottles is a rare yellow one that refills the tank completely. Collected bottles disappear and respawn (with freshly rolled kinds) at the start of every lap.
+- **Selectable race distance with rain and puddles** — pressing Start opens a 1 / 3 / 5 / 10-lap chooser. Races of 5 or 10 laps have a chance to bring rain for 20 seconds; rain streaks fall around the car, puddles form on the road, and driving through a puddle cuts lateral grip so the car slides. Puddles stay wet for the rest of the race, while a HUD chip shows the rain timer or wet-track warning.
 - **Five AI rivals** — VIPER, BLAZE, NOVA, GHOST and TITAN. Each has its own top speed, cornering grip, racing-line bias and aggression. They plan corner speeds from upcoming curvature, avoid other cars, use nitro on straights, recover if beached, and a gentle rubber band keeps the pack close.
-- **Full race loop** — animated main menu over a live 3D showreel, 3-2-1-GO countdown with beeps, 3-lap race, live standings, lap banners (`LAP 2 / 3`, `FINAL LAP`), finish results table with gaps/lap times, race-again and main-menu actions.
-- **Complete HUD** — position, lap counter, race clock, current/best/last lap, 3-digit speedometer, nitro bar with state hints, dotted mini-map with live car markers, controls strip, pause overlay and results screen.
-- **Procedural audio** — an original 8-bar synthwave loop (112 BPM, A minor), a looping engine whose pitch follows speed/revs, and 11 sound effects (countdown, GO, lap, final lap, finish, win, nitro, boost pad, crash, UI click/back). Every sound is synthesised into in-memory WAVs at startup.
+- **Full race loop** — animated main menu over a live 3D showreel, distance selector, 3-2-1-GO countdown with beeps, 1/3/5/10-lap races, live standings, lap banners (`LAP 2 / 5`, `FINAL LAP`), finish results table with gaps/lap times, race-again and main-menu actions.
+- **Complete HUD** — position, lap counter, race clock, current/best/last lap, 3-digit speedometer, left-side nitrous bar with a 20% lock zone, boost timer, flashing low-nitro warning and state hints, weather chip, dotted mini-map with live car markers, controls strip, pause overlay and results screen.
+- **Procedural audio** — an original 8-bar synthwave loop (112 BPM, A minor), a looping engine whose pitch follows speed/revs, and 11 sound effects (countdown, GO, lap, final lap, finish, win, nitro, nitrous bottle, crash, UI click/back). Every sound is synthesised into in-memory WAVs at startup.
 - **Self-contained binary** — fonts are embedded with `embedded_asset!`, so the release executable needs no asset folder next to it.
-- **Camera options** — press `C` to switch between the standard chase camera and a tighter close chase camera. Both have speed/boost FOV changes and impact/off-road shake.
+- **Camera options** — press `C` to cycle through the standard chase camera, a tighter close chase camera and a first-person hood view. The chase views pull back, rise and widen FOV as speed and nitro build, while the first-person view sits above the nose, follows the chassis roll/pitch and widens FOV with speed and boost; all three have impact/off-road shake.
 
 ---
 
@@ -53,12 +55,14 @@ Bevy gives us a pure-Rust, single-command build and first-class Metal/DX12 rende
 | Brake / Reverse | `S` or `↓` |
 | Steer | `A` / `D` or `←` / `→` |
 | Handbrake drift | `Space` |
-| Nitro boost | `Left Shift` or `Right Shift` |
-| Toggle chase camera | `C` |
+| Nitro boost (needs at least 20% charge; 5 s at full) | `Left Shift` or `Right Shift` |
+| Cycle camera (chase / close / first person) | `C` |
 | Reset car to the track | `R` (while driving) |
 | Pause / resume | `Esc` |
 | Mute / unmute all audio | `M` |
-| Start race / restart / confirm | `Enter`, or click the buttons |
+| Open distance menu / confirm | `Enter` or `Space`, or click the buttons |
+| Choose 1 / 3 / 5 / 10 laps (in distance menu) | `1` / `3` / `5` / `0`, or click the laps button |
+| Back from distance menu | `Esc` |
 | Main menu from results | `Esc` |
 | In pause menu | `Esc` resume, `R` restart, `Q` main menu |
 | Quit from main menu | `Esc` or the Quit button |
@@ -120,9 +124,9 @@ GitHub Actions (`.github/workflows/build.yml`) runs `cargo fmt --check`, `cargo 
 ## How to play well
 
 1. **Stay on the asphalt.** Crossing the white line / kerbs onto the run-off area drops your top speed drastically and makes the car slide. The neon barriers are solid — scraping them kills momentum.
-2. **Drift to earn nitro.** Tap `Space` while steering into a corner; the rear steps out, your lateral slip charges the nitro bar, and you can keep the throttle pinned. Release the handbrake to regain grip.
-3. **Use nitro on straights.** `Shift` gives a large acceleration and top-speed boost (with bigger flames, wider FOV and camera shake). Don't waste it mid-corner.
-4. **Aim for the glowing cyan pads.** Each one grants +30% nitro and a ~1.5 s boost. They are placed on the four straightest sections of the lap.
+2. **Let nitro refill.** The nitrous bar refills automatically in 15 seconds; drifting with `Space` speeds it up. Grabbing a blue bottle adds 40% (2 seconds of boost), while a rare yellow bottle (about 1 in 3) fills it completely. Collected bottles come back at the start of every lap.
+3. **Use nitro on straights.** You need at least 20% charge to light it: hold `Shift` when the bar is at or above the 20% mark. Once lit, a full tank burns for 5 seconds and the boost is never cut short, even as the bar drops below 20% (where the display flashes red) and 10% (solid red, flames shrinking to nothing at 0%). Exhaust pipes and flames turn red during the final 1.5 seconds. Don't waste it mid-corner.
+4. **Read the sky in longer races.** 5- and 10-lap races can bring a 20-second rain shower. Puddles appear on the road and cut your lateral grip — the wet patches stay slippery for the rest of the race, so avoid them or be ready to catch the slide.
 5. **You start last.** The rubber band slows a rival that gets more than ~60 m ahead and helps one that falls far behind, so the pack stays close and overtakes are always possible.
 
 ---
@@ -132,13 +136,14 @@ GitHub Actions (`.github/workflows/build.yml`) runs `cargo fmt --check`, `cargo 
 | File | Purpose |
 | --- | --- |
 | `src/main.rs` | App setup, states, schedule wiring, embedded fonts, QA automation hooks |
-| `src/track.rs` | Spline circuit math, arc-length resampling, track frames, curvature, racing line, boost pads, grid slots; unit tests |
-| `src/world.rs` | Procedural world: sky dome, sun, lighting, road/markings/kerbs/barriers/boost-pad meshes, gates, gantry, grandstands, trees, rocks, hills, mountains |
-| `src/car.rs` | Car model, fixed-step arcade physics, nitro/drift/boost-pad logic, AI driver, collisions, visual sync; unit tests |
-| `src/race.rs` | App states, countdown/clock, standings, finish detection, restart logic, formatting helpers |
-| `src/camera.rs` | Menu showreel camera, chase/close race cameras, FOV and shake |
+| `src/track.rs` | Spline circuit math, arc-length resampling, track frames, curvature, racing line, nitrous bottle spawns, grid slots; unit tests |
+| `src/world.rs` | Procedural world: sky dome, sun, lighting, road/markings/kerbs/barriers meshes, spinning nitrous bottle visuals, gates, gantry, grandstands, trees, rocks, hills, mountains |
+| `src/car.rs` | Car model, fixed-step arcade physics, nitro/drift/bottle pickup/puddle-grip logic, AI driver, collisions, visual sync; unit tests |
+| `src/weather.rs` | Rain scheduling and chance, puddles and slick-road data, rain-streak and puddle visuals, weather HUD state; unit tests |
+| `src/race.rs` | App states, selected lap count, countdown/clock, standings, finish detection, restart logic, formatting helpers |
+| `src/camera.rs` | Menu showreel camera, chase/close/first-person race cameras, FOV and shake |
 | `src/audio.rs` | WAV encoder, synthwave loop, engine loop, SFX synthesis, playback/mute/ducking systems; unit tests |
-| `src/ui.rs` | Main menu, HUD, mini-map, pause overlay, results overlay, buttons and hotkeys |
+| `src/ui.rs` | Main menu, lap-distance selector, HUD with nitrous and weather widgets, mini-map, pause overlay, results overlay, buttons and hotkeys |
 | `src/util.rs` | Deterministic RNG, colour helpers, custom vertex-coloured mesh builder |
 | `src/fonts/` | Embedded OFL fonts (Russo One, Chakra Petch) |
 | `licenses/` | SIL Open Font License texts for the fonts |
@@ -151,14 +156,19 @@ GitHub Actions (`.github/workflows/build.yml`) runs `cargo fmt --check`, `cargo 
 cargo test
 ```
 
-Seven unit tests cover:
+Fifteen unit tests cover:
 
-- circuit length, uniform spacing, start direction, no self-overlap and boost pad placement
+- circuit length, uniform spacing, start direction, no self-overlap and bottle spawn placement
 - starting grid slots behind the line
 - car acceleration to top speed, right-turn steering response, braking then reversing
+- the 5-second nitro burn, its red-exhaust ending warning and the 15-second refill
+- the 20% activation lock-out, uninterrupted burn below 20% and shrinking flames below 10%
+- blue and yellow bottle refills, deactivation, respawn and the 1-in-3 yellow chance
+- puddle slipperiness and puddle ellipse containment
+- dry short races, rain probability/duration in long races and lingering wet puddles
 - generated synthwave loop and WAV validity, engine loop generation
 
-The game was also smoke-tested end-to-end on macOS using its built-in automation hooks: menu → countdown → race start, manual throttle + nitro, a full 3-lap race driven by the AI autopilot, lap banner, pause overlay, finish detection, results table and screenshot capture of every screen. A typical autopilot race finishes in about 60 seconds with all six cars within a few seconds of each other (fastest lap ≈ 18.75 s, winning time ≈ 57.5 s).
+The game was also smoke-tested end-to-end on macOS using its built-in automation hooks: menu → distance selector → countdown → race start, manual throttle + nitro, full multi-lap races driven by the AI autopilot, rain and slippery puddles, lap banners, pause overlay, finish detection, results table and screenshot capture of every screen. A typical autopilot 3-lap race finishes in about 60 seconds with all six cars within a few seconds of each other (fastest lap ≈ 18.75 s, winning time ≈ 57.5 s).
 
 ### QA automation hooks (optional, environment variables)
 
@@ -169,6 +179,9 @@ These are dormant unless set and are only used for smoke tests and screenshots:
 | `APEX_START=Racing` | Skip the menu and start in a race |
 | `APEX_AUTOPILOT=1` | Drive the player's car with the AI brain |
 | `APEX_SPEED=4` | Virtual time multiplier for faster end-to-end tests |
+| `APEX_CAMERA=first` | Start in a camera view (`chase`, `close` or `first`) |
+| `APEX_LAPS=5` | Preselect the race distance in laps (1, 3, 5 or 10) |
+| `APEX_RAIN=5` | Force a rain shower at race-clock time 5 s (QA override) |
 | `APEX_HOLD=w,shift` | Hold keys from frame 0 (`w,a,s,d,shift,space,c,r,esc,enter,q`) |
 | `APEX_LOG_RACE=1` | Log speed/progress/lap/position for all cars every 90 frames |
 | `APEX_SHOT_FRAME=140` | Take a screenshot at a frame number |
@@ -184,7 +197,7 @@ Example: `APEX_START=Racing APEX_AUTOPILOT=1 APEX_SPEED=4 APEX_SHOT_ON_FINISH=1 
 
 ## What this is — and what would come next
 
-This is a complete, playable **vertical slice**: one polished circuit, one car (the cyan "YOU" machine), five rivals, three laps and a full menu → race → results loop. It is not a full live-service racing game. If you want to grow it toward the scope of a commercial arcade racer, the natural next steps are:
+This is a complete, playable **vertical slice**: one polished circuit, one car (the cyan "YOU" machine), five rivals, selectable 1/3/5/10-lap races, weather and a full menu → race → results loop. It is not a full live-service racing game. If you want to grow it toward the scope of a commercial arcade racer, the natural next steps are:
 
 - **Content:** 3–6 more circuits (the spline-based track generator makes new layouts cheap), additional player cars with different handling stats, liveries and a garage/selection screen
 - **Progression:** championships/career events, star objectives, upgrades and currency; persistent save file

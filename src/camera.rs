@@ -1,4 +1,4 @@
-//! Menu showreel camera, arcade chase camera and bumper/hood camera.
+//! Menu showreel camera, arcade chase camera, close chase camera and first-person view.
 
 use bevy::camera::{Exposure, Hdr};
 use bevy::core_pipeline::tonemapping::Tonemapping;
@@ -18,6 +18,17 @@ pub enum CameraView {
     #[default]
     Chase,
     Close,
+    FirstPerson,
+}
+
+impl CameraView {
+    fn next(self) -> Self {
+        match self {
+            CameraView::Chase => CameraView::Close,
+            CameraView::Close => CameraView::FirstPerson,
+            CameraView::FirstPerson => CameraView::Chase,
+        }
+    }
 }
 
 #[derive(Resource, Default)]
@@ -25,6 +36,9 @@ pub struct CameraRig {
     pos: Vec3,
     look: Vec3,
     fov: f32,
+    /// Smoothed speed/boost zoom-out factor (0 at rest, 1 at top speed,
+    /// higher with nitro/boost).
+    zoom: f32,
     yaw: f32,
     initialized: bool,
 }
@@ -131,22 +145,92 @@ pub fn update_camera(
     }
 
     if keys.just_pressed(KeyCode::KeyC) {
-        *view = match *view {
-            CameraView::Chase => CameraView::Close,
-            CameraView::Close => CameraView::Chase,
-        };
+        *view = view.next();
     }
     let view_changed = *last_view != Some(*view);
     *last_view = Some(*view);
 
     let speed_ratio = (car.speed.max(0.0) / 66.0).clamp(0.0, 1.4);
-    let boosting = car.boosting || car.boost_timer > 0.0;
+    let boosting = car.boosting;
+    // Weight the curve toward high speed so the camera stays tight at low
+    // speed and pulls back aggressively near top speed and under boost.
+    let target_zoom = speed_ratio.powf(1.4) + if boosting { 0.4 } else { 0.0 };
 
-    // Camera rig parameters for the active view.
+    let snap = !rig.initialized || race.snap_camera || view_changed;
+    if snap {
+        rig.zoom = target_zoom;
+    } else {
+        let k_zoom = 1.0 - (-4.0 * dt).exp();
+        rig.zoom += (target_zoom - rig.zoom) * k_zoom;
+    }
+    let zoom = rig.zoom;
+
+    // Shake from impacts, off-road rumble and boost.
+    let amp = race.shake
+        + if car.offroad && race.phase == RacePhase::Racing {
+            0.042
+        } else {
+            0.0
+        }
+        + if boosting { 0.018 } else { 0.0 };
+    let shake = Vec3::new(
+        (elapsed * 71.3).sin() + 0.5 * (elapsed * 37.1).sin(),
+        (elapsed * 63.7 + 1.3).sin(),
+        (elapsed * 53.1 + 2.1).sin(),
+    ) * amp;
+
+    let shake_look = Vec3::new(
+        (elapsed * 67.9 + 0.7).sin(),
+        (elapsed * 59.3 + 2.4).sin(),
+        (elapsed * 47.7 + 1.1).sin(),
+    ) * amp
+        * 1.4;
+
+    // --- First person: hood camera at the front of the car -----------------
+    if *view == CameraView::FirstPerson {
+        let target_fov = 64.0 + speed_ratio * 4.0 + if boosting { 6.0 } else { 0.0 };
+        if snap {
+            rig.fov = target_fov;
+            rig.initialized = true;
+            race.snap_camera = false;
+        } else {
+            let k_fov = 1.0 - (-5.0 * dt).exp();
+            rig.fov += (target_fov - rig.fov) * k_fov;
+        }
+        rig.fov = rig.fov.clamp(40.0, 100.0);
+
+        // Follow the chassis rigidly, including its roll and pitch, so the
+        // view feels attached to the car. A slight glance into the steering
+        // input and a touch of downward pitch keeps the road framed, while
+        // the camera sits just above the nose so only a slim hood lip shows.
+        let orientation = Quat::from_rotation_y(car.yaw)
+            * Quat::from_rotation_z(car.roll)
+            * Quat::from_rotation_x(car.pitch);
+        let eye = car.pos + orientation * Vec3::new(0.0, 1.02, -1.88);
+        let look = Quat::from_rotation_y(-car.steer_vis * 0.10) * Quat::from_rotation_x(-0.02);
+        let rot_shake = Quat::from_euler(
+            EulerRot::XYZ,
+            shake_look.y * 0.3,
+            shake_look.x * 0.3,
+            shake_look.z * 0.12,
+        );
+        transform.translation = eye + shake * 0.55;
+        transform.rotation = orientation * look * rot_shake;
+
+        if let Projection::Perspective(p) = &mut *projection {
+            p.fov = rig.fov.to_radians();
+        }
+        race.shake *= (-dt * 4.0).exp();
+        return;
+    }
+
+    // Camera rig parameters for the active view. Distance and height grow
+    // with the speed/boost zoom so the car sits further away and smaller at
+    // high speed, selling the sense of pace.
     let (dist, height, lateral_gain, look_dist, look_height, target_fov, yaw_rate) = match *view {
         CameraView::Chase => (
-            6.5 + speed_ratio * 0.9 + if boosting { 0.6 } else { 0.0 },
-            2.8 + speed_ratio * 0.3 + if boosting { 0.1 } else { 0.0 },
+            6.5 + zoom * 2.4,
+            2.8 + zoom * 0.6,
             0.3,
             5.2 + speed_ratio * 4.6,
             1.1,
@@ -154,17 +238,17 @@ pub fn update_camera(
             5.5,
         ),
         CameraView::Close => (
-            4.5 + speed_ratio * 0.55 + if boosting { 0.35 } else { 0.0 },
-            2.05 + speed_ratio * 0.2,
+            4.5 + zoom * 1.8,
+            2.05 + zoom * 0.45,
             0.22,
             5.4 + speed_ratio * 5.4,
             1.15,
             56.0 + speed_ratio * 4.5 + if boosting { 6.5 } else { 0.0 },
             7.0,
         ),
+        CameraView::FirstPerson => unreachable!("first-person view returns above"),
     };
 
-    let snap = !rig.initialized || race.snap_camera || view_changed;
     // The rig's yaw follows the car smoothly, while its distance is rigidly
     // tied to the current car position. That keeps the player's car framed
     // even under hard acceleration or nitro, while corners and drifts still
@@ -194,27 +278,6 @@ pub fn update_camera(
         rig.fov += (target_fov - rig.fov) * k_fov;
     }
     rig.fov = rig.fov.clamp(40.0, 100.0);
-
-    // Shake from impacts, off-road rumble and boost.
-    let amp = race.shake
-        + if car.offroad && race.phase == RacePhase::Racing {
-            0.042
-        } else {
-            0.0
-        }
-        + if boosting { 0.018 } else { 0.0 };
-    let shake = Vec3::new(
-        (elapsed * 71.3).sin() + 0.5 * (elapsed * 37.1).sin(),
-        (elapsed * 63.7 + 1.3).sin(),
-        (elapsed * 53.1 + 2.1).sin(),
-    ) * amp;
-
-    let shake_look = Vec3::new(
-        (elapsed * 67.9 + 0.7).sin(),
-        (elapsed * 59.3 + 2.4).sin(),
-        (elapsed * 47.7 + 1.1).sin(),
-    ) * amp
-        * 1.4;
 
     transform.translation = rig.pos + shake;
     transform.look_at(rig.look + shake_look, Vec3::Y);
